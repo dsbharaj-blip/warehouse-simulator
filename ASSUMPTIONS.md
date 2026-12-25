@@ -26,11 +26,11 @@ This file records the reasonable architectural and domain decisions made while i
 - A* / directed BFS uses flat typed arrays and a monotonically increasing visited stamp to avoid GC pressure with 1,000–2,000 robots.
 - Empty robots may drive under stored racks (`STORAGE_SLOT`); carrying robots must strictly obey one-way travel lanes (`FLOOR_LANE`, `QUEUE_CELL`, `STATION_PAD`).
 - Cell reservation checks prevent two robots from occupying the same cell OR swapping cells head-on (`A -> B` and `B -> A`) during the same tick.
-- When a robot waits on a blocked target beyond a threshold or participates in a wait cycle, deadlock detection triggers recovery: logs the event, increments deadlock count, drops stale path, and reroutes (allowing temporary lane relaxation only for empty yielding robots).
+- Brief traffic waits (crossing `blockedSec >= 1.0s` once per stall) are tracked separately from true deadlocks (`deadlockCount`), which count wait-for cycles (`A -> B -> ... -> A`) persisting `>= 1.5s` or non-cycle, non-station stalls persisting `>= 12.0s` (resetting `stuckSec` after recovery). On reroutes, A* applies queue, station-pad, and occupancy congestion costs and retains one-way lane discipline until `reroutes >= 8`.
 - Battery drains faster when carrying a rack than when travelling empty, and robots automatically detour to the nearest free charger when battery drops below 22%.
 
 ## 4. Orders, Totes & Outbound Carriers
-- Orders have priority (`Same-Day`, `Expedited`, `Standard`), 1–4 line items, and a ship cut-off time relative to creation time (Same-Day: 45 min, Expedited: 2 hrs, Standard: 6 hrs).
+- Orders have priority (`Same-Day`, `Expedited`, `Standard`), 1–4 line items, and a ship cut-off time relative to creation time: **standard profile** (non-overlapping) uses Same-Day 15–25 min, Expedited 40–60 min, Standard 90–130 min; **synthetic tight cut-off stress profile** (overlapping) uses Same-Day 3–7 min, Expedited 4–9 min, Standard 6–12 min.
 - Each order (or single-line pick allocation) maps to a tote at a pick station. Once all items for that tote are picked, the tote is marked full and placed into an empty section of a tote rack.
 - Outbound docks represent 4 carriers (`SwiftAir`, `NorthLine`, `MetroFreight`, `PacificCargo`). Trucks depart on regular scheduled intervals (delayed if a "Late Truck" event is injected), moving staged totes atomically from `awaitingShipment` to `shipped`.
 
@@ -54,9 +54,12 @@ This file records the reasonable architectural and domain decisions made while i
 - Every blocked bypass attempt and confirmed release is recorded in `safetyIncidents` with timestamp, target, cause, action, and resolution.
 
 ## 9. 10-Seed Controlled Strategy Experiment & Case Study Baseline
-- Paired comparison uses fixed seeds `1001..1010` under the Holiday Peak preset (`160` robots, `280` racks, `120` SKUs, `8` inbound, `12` pick, `4` outbound, `36` orders/min, `28%` Same-Day, `40%` Expedited, `1,200` ticks = `300s` simulated).
-- The baseline JSON saved in `src/data/baselineExperiment.json` was produced directly by executing `runStrategyExperiment()` on the real simulation engine in Node—zero fabricated or hard-coded numbers.
-- Honest horizon caveat: inside a 300s simulated window, orders do not hit their 45-minute Same-Day cut-off, so on-time % ties at 100.0% across all strategies and Highest Priority matches Earliest Cut-Off because Same-Day orders share a fixed 45-minute deadline offset.
+- Paired comparison uses fixed seeds `1001..1010` (`160` robots, `280` racks, `120` SKUs, `8` inbound, `12` pick, `4` outbound, `36` orders/min, `28%` Same-Day, `40%` Expedited).
+- Three real saved runs live in `src/data/experiments.json` (with `baselineExperiment.json` matching the 15-min headline):
+  - **Headline (`holiday_peak`, 15 min, 2 min warm-up excluded):** standard cut-offs; 0 deadlines reached inside the window, so On-Time % is reported honestly as `"Not measurable in this window"`.
+  - **Tight Cut-Off Stress (`tight_cutoff`, 15 min, 2 min warm-up excluded):** synthetic overlapping 3–12 min deadlines so late orders occur (`9,134` deadlines reached across the 30 runs).
+  - **Short Window (`holiday_peak`, 5 min, no warm-up):** retained for direct before/after comparison against the pre-fix engine.
+- `Highest Priority` ranks strictly by priority class → arrival time → cut-off tie-break across `orderRelease`, `rackSelection`, and `outboundSequencing`; `Earliest Cut-Off` ranks by cut-off → priority class → arrival time.
 
 ## 10. Portfolio Privacy & Synthetic Data Boundaries
 - All layouts, carrier names (`SwiftAir`, `NorthLine`, `MetroFreight`, `PacificCargo`), SKUs, and order streams are 100% synthetic. No employer names, branding, proprietary layouts, secrets, or personal data appear in source code.

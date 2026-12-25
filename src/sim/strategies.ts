@@ -165,11 +165,11 @@ export const BUILTIN_STRATEGY_META: Record<
   },
   highest_priority: {
     label: 'Highest Priority First',
-    description: 'Prefers Same-Day over Expedited over Standard.',
+    description: 'Ranks by priority class (Same-Day > Expedited > Standard), then oldest arrival, with cut-off as final tie-break.',
   },
   earliest_cutoff: {
     label: 'Earliest Cut-Off First',
-    description: 'Minimizes remaining time to ship cut-off deadline.',
+    description: 'Ranks strictly by earliest remaining ship cut-off, with priority and arrival as tie-breaks.',
   },
   nearest_robot: {
     label: 'Nearest Robot / Distance',
@@ -348,32 +348,57 @@ export function selectByStrategy(
   }
 
   if (mode === 'highest_priority') {
+    // Strict lexicographic ranking:
+    // 1. Priority class (higher priorityScore first: Same-Day 3 > Expedited 2 > Standard 1)
+    // 2. Arrival time (older arrival first: larger ageSec, or smaller seqIndex if ageSec omitted)
+    // 3. Cut-off time (smaller timeToCutoffSec first) as final tie-break only
     let bestIdx = 0;
-    let bestScore = -Infinity;
-    for (let i = 0; i < candidates.length; i++) {
-      const c = candidates[i];
-      const score =
-        (c.priorityScore ?? 1) * 10000 -
-        (c.timeToCutoffSec ?? 0) * 0.05 -
-        (c.dist ?? 0) * 0.1;
-      if (score > bestScore) {
-        bestScore = score;
-        bestIdx = i;
+    for (let i = 1; i < candidates.length; i++) {
+      const a = candidates[i];
+      const b = candidates[bestIdx];
+      const prioDiff = (a.priorityScore ?? 1) - (b.priorityScore ?? 1);
+      if (prioDiff !== 0) {
+        if (prioDiff > 0) bestIdx = i;
+        continue;
       }
+      if (a.ageSec !== undefined && b.ageSec !== undefined && Math.abs(a.ageSec - b.ageSec) > 1e-6) {
+        if (a.ageSec > b.ageSec) bestIdx = i;
+        continue;
+      }
+      if (a.seqIndex !== undefined && b.seqIndex !== undefined && Math.abs(a.seqIndex - b.seqIndex) > 1e-6) {
+        if (a.seqIndex < b.seqIndex) bestIdx = i;
+        continue;
+      }
+      const cutA = a.timeToCutoffSec ?? Infinity;
+      const cutB = b.timeToCutoffSec ?? Infinity;
+      if (cutA < cutB) bestIdx = i;
     }
     return bestIdx;
   }
 
   if (mode === 'earliest_cutoff') {
+    // Strict lexicographic ranking:
+    // 1. Earliest remaining ship cut-off (smaller timeToCutoffSec first)
+    // 2. Priority class (higher priorityScore first) as tie-break
+    // 3. Arrival time (older arrival first) as final tie-break
     let bestIdx = 0;
-    let bestCutoff = Infinity;
-    for (let i = 0; i < candidates.length; i++) {
-      const c = candidates[i];
-      const val = (c.timeToCutoffSec ?? 99999) - (c.priorityScore ?? 1) * 30;
-      if (val < bestCutoff) {
-        bestCutoff = val;
-        bestIdx = i;
+    for (let i = 1; i < candidates.length; i++) {
+      const a = candidates[i];
+      const b = candidates[bestIdx];
+      const cutA = a.timeToCutoffSec ?? Infinity;
+      const cutB = b.timeToCutoffSec ?? Infinity;
+      if (Math.abs(cutA - cutB) > 1e-6) {
+        if (cutA < cutB) bestIdx = i;
+        continue;
       }
+      const prioDiff = (a.priorityScore ?? 1) - (b.priorityScore ?? 1);
+      if (prioDiff !== 0) {
+        if (prioDiff > 0) bestIdx = i;
+        continue;
+      }
+      const ageA = a.ageSec ?? -(a.seqIndex ?? 0);
+      const ageB = b.ageSec ?? -(b.seqIndex ?? 0);
+      if (ageA > ageB) bestIdx = i;
     }
     return bestIdx;
   }

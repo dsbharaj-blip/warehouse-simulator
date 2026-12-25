@@ -1,42 +1,18 @@
 import {
   DIAGNOSTIC_TEST_DEFS,
   EXPERIMENT_SEEDS_10,
+  buildExperimentReport,
   getExperimentStrategies,
   runComparisonSimulation,
   runDiagnosticTestById,
 } from '../sim/diagnostics';
 import {
   ComparisonRunResult,
-  MetricStats,
   SimConfig,
   StrategyBundle,
-  StrategyExperimentReport,
-  StrategyExperimentStrategySummary,
 } from '../sim/types';
 
 let experimentCancelled = false;
-
-function calcStats(
-  values: number[],
-  fifoValues: number[],
-  lowerIsBetter: boolean,
-  eps = 1e-4,
-): MetricStats {
-  const n = values.length;
-  const mean = n > 0 ? values.reduce((a, b) => a + b, 0) / n : 0;
-  const min = n > 0 ? Math.min(...values) : 0;
-  const max = n > 0 ? Math.max(...values) : 0;
-  let beats = 0;
-  let ties = 0;
-  let worse = 0;
-  for (let i = 0; i < n; i++) {
-    const diff = values[i] - (fifoValues[i] ?? values[i]);
-    if (Math.abs(diff) <= eps) ties++;
-    else if ((lowerIsBetter && diff < -eps) || (!lowerIsBetter && diff > eps)) beats++;
-    else worse++;
-  }
-  return { mean, min, max, beatsFifoCount: beats, tiesFifoCount: ties, worseThanFifoCount: worse };
-}
 
 self.onmessage = async (ev: MessageEvent) => {
   const msg = ev.data as {
@@ -49,6 +25,8 @@ self.onmessage = async (ev: MessageEvent) => {
       ticks?: number;
       seeds?: number[];
       ticksPerRun?: number;
+      warmupTicks?: number;
+      label?: string;
     };
   };
 
@@ -103,7 +81,8 @@ self.onmessage = async (ev: MessageEvent) => {
     experimentCancelled = false;
     const baseConfig = msg.payload?.config;
     const seeds = msg.payload?.seeds ?? EXPERIMENT_SEEDS_10;
-    const ticksPerRun = msg.payload?.ticksPerRun ?? 900;
+    const ticksPerRun = msg.payload?.ticksPerRun ?? 3600;
+    const warmupTicks = msg.payload?.warmupTicks ?? 0;
     if (!baseConfig) return;
 
     const t0 = performance.now();
@@ -129,41 +108,27 @@ self.onmessage = async (ev: MessageEvent) => {
           type: 'EXPERIMENT_PROGRESS',
           payload: { done, total, seed, strategyName: strat.name },
         });
-        const r = runComparisonSimulation({ ...baseConfig, seed }, strat, ticksPerRun);
+        const r = runComparisonSimulation(
+          { ...baseConfig, seed },
+          strat,
+          ticksPerRun,
+          warmupTicks,
+        );
         runsByStrategy[bi].push(r);
         done++;
       }
     }
 
-    const fifoRuns = runsByStrategy[0] ?? [];
-    const summaries: StrategyExperimentStrategySummary[] = strategies.map((strat, bi) => {
-      const runs = runsByStrategy[bi] ?? [];
-      return {
-        strategyId: strat.id,
-        strategyName: strat.name,
-        runs,
-        avgRackTripSec: calcStats(runs.map((r) => r.avgRackTripSec), fifoRuns.map((r) => r.avgRackTripSec), true, 0.05),
-        p95RackTripSec: calcStats(runs.map((r) => r.p95RackTripSec), fifoRuns.map((r) => r.p95RackTripSec), true, 0.05),
-        onTimePct: calcStats(runs.map((r) => r.onTimePct), fifoRuns.map((r) => r.onTimePct), false, 0.05),
-        shippedPerHour: calcStats(runs.map((r) => r.shippedPerHour), fifoRuns.map((r) => r.shippedPerHour), false, 0.5),
-        totalDistanceCells: calcStats(runs.map((r) => r.totalDistanceCells ?? 0), fifoRuns.map((r) => r.totalDistanceCells ?? 0), true, 1),
-      };
-    });
-
-    const report: StrategyExperimentReport = {
-      runId: `EXP-${baseConfig.scenarioId.toUpperCase()}-${seeds.length}S-${Date.now().toString(36).slice(-5)}`,
-      scenarioId: baseConfig.scenarioId,
+    const report = buildExperimentReport({
+      baseConfig,
       seeds,
       ticksPerRun,
-      simDurationSec: ticksPerRun * baseConfig.tickSeconds,
-      completedAtIso: new Date().toISOString(),
+      warmupTicks,
+      label: msg.payload?.label,
+      runsByStrategy,
+      strategies,
       elapsedTotalMs: performance.now() - t0,
-      robotCount: baseConfig.robotCount,
-      orderArrivalRatePerMin: baseConfig.orderArrivalRatePerMin,
-      sameDayShare: baseConfig.sameDayShare,
-      expeditedShare: baseConfig.expeditedShare,
-      summaries,
-    };
+    });
     self.postMessage({ type: 'EXPERIMENT_DONE', payload: report });
   }
 };

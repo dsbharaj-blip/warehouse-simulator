@@ -184,8 +184,11 @@ export type ScenarioId =
   | 'holiday_peak'
   | 'inbound_surge'
   | 'same_day_rush'
+  | 'tight_cutoff'
   | 'station_outage'
   | 'robot_shortage';
+
+export type CutoffProfile = 'standard' | 'tight';
 
 export interface SimConfig {
   seed: number;
@@ -214,6 +217,7 @@ export interface SimConfig {
   stowRule: StowRuleId;
   scenarioId: ScenarioId;
   stuckThresholdSec: number;
+  cutoffProfile?: CutoffProfile;
 }
 
 export const DEFAULT_CONFIG: SimConfig = {
@@ -656,6 +660,7 @@ export interface DashboardSummary {
   avgBatteryPct: number;
   stuckRobotCount: number;
   deadlockCount: number;
+  briefWaitCount?: number;
   collisionCount: number;
   swapCollisionCount: number;
   rerouteCount: number;
@@ -1007,10 +1012,14 @@ export interface ComparisonRunResult {
   strategyName: string;
   seed: number;
   simDurationSec: number;
+  warmupSec?: number;
+  measuredDurationSec?: number;
   ordersShipped: number;
   ordersLate: number;
-  onTimePct: number;
-  sameDayOnTimePct: number;
+  deadlinesReachedCount?: number;
+  onTimeMeasurable?: boolean;
+  onTimePct: number | null;
+  sameDayOnTimePct: number | null;
   shippedPerHour: number;
   pickedPerHour: number;
   picksPerRackVisit: number;
@@ -1018,6 +1027,7 @@ export interface ComparisonRunResult {
   avgRackTripSec: number;
   p95RackTripSec: number;
   deadlocks: number;
+  briefWaits?: number;
   collisions: number;
   inventoryBalanced: boolean;
   elapsedMs: number;
@@ -1128,16 +1138,28 @@ export interface StrategyExperimentStrategySummary {
   avgRackTripSec: MetricStats;
   p95RackTripSec: MetricStats;
   onTimePct: MetricStats;
+  onTimeMeasurable?: boolean;
   shippedPerHour: MetricStats;
+  pickedPerHour?: MetricStats;
   totalDistanceCells: MetricStats;
+  deadlocks?: MetricStats;
+  briefWaits?: MetricStats;
+  collisionsTotal?: number;
 }
 
 export interface StrategyExperimentReport {
   runId: string;
+  label?: string;
   scenarioId: ScenarioId;
+  cutoffProfile?: CutoffProfile;
   seeds: number[];
   ticksPerRun: number;
+  warmupTicks?: number;
   simDurationSec: number;
+  warmupSec?: number;
+  measuredDurationSec?: number;
+  onTimeMeasurable?: boolean;
+  deadlinesReachedTotal?: number;
   completedAtIso: string;
   elapsedTotalMs: number;
   robotCount: number;
@@ -1248,13 +1270,33 @@ export const SCENARIO_PRESETS: Record<
   },
   same_day_rush: {
     name: 'Same-Day Rush',
-    description: 'Over 60% urgent Same-Day orders with tight cut-off deadlines.',
+    description: 'Over 60% urgent Same-Day orders with high peak arrival pressure.',
     patch: {
       robotCount: 1000,
       orderArrivalRatePerMin: 26,
       sameDayShare: 0.62,
       expeditedShare: 0.25,
       inboundArrivalIntervalSec: 32,
+      cutoffProfile: 'standard',
+    },
+  },
+  tight_cutoff: {
+    name: 'Tight Cut-Off Stress (Synthetic)',
+    description: 'Overlapping 3–12 min cut-offs so late orders occur within 5–15 min windows and priorities diverge from deadlines.',
+    patch: {
+      robotCount: 160,
+      rackCount: 280,
+      skuCount: 120,
+      inboundStations: 8,
+      pickStations: 12,
+      outboundDocks: 4,
+      orderArrivalRatePerMin: 36,
+      inboundArrivalIntervalSec: 20,
+      truckDispatchIntervalSec: 60,
+      sameDayShare: 0.28,
+      expeditedShare: 0.4,
+      workerPickSec: 2.0,
+      cutoffProfile: 'tight',
     },
   },
   station_outage: {

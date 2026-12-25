@@ -2,5 +2,7 @@
   "name": "Warehouse Flow Simulator",
   "description": "Real-time interactive simulation of a robotic goods-to-person warehouse with Web Worker physics, A* pathfinding, Strategy Lab, analytics, and automated diagnostics.",
   "requestFramePermissions": [],
-  "majorCapabilities": []
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
 }

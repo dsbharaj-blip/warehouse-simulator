@@ -1,5 +1,7 @@
 import {
   CELL_DOCK,
+  CELL_QUEUE,
+  CELL_STATION,
   CELL_STORAGE,
   CELL_WALL,
   DIR_ANY,
@@ -49,8 +51,8 @@ export class GridPathfinder {
 
   /**
    * Computes a route from (sx, sy) to (gx, gy).
-   * - If carrying === true: robots MUST stay off storage slots (except start/goal)
-   *   and strongly obey one-way travel lanes (heavy penalty against wrong way).
+   * - If carrying === true: robots MUST stay off storage slots (except start/goal),
+   *   strongly avoid passing through station queues/pads, and obey one-way travel lanes.
    * - If carrying === false: robots may drive under stored racks freely.
    * - Never enters CELL_WALL, CELL_DOCK, or dynamically blocked aisle cells (except start).
    */
@@ -62,6 +64,8 @@ export class GridPathfinder {
     carrying: boolean,
     relaxOneWay = false,
     maxExpansions = 4200,
+    occupancy?: Int32Array,
+    ignoreRobotIdx = -1,
   ): number[] {
     const start = cellIdx(sx, sy, this.w);
     const goal = cellIdx(gx, gy, this.w);
@@ -173,6 +177,22 @@ export class GridPathfinder {
         if (!carrying && cType === CELL_STORAGE) {
           stepCost = 1.05; // empty robots can freely drive under stored racks
         }
+        // Keep passing/returning robots out of station queues and other station pads
+        if (nIdx !== goal) {
+          if (cType === CELL_QUEUE) {
+            stepCost += carrying ? 20.0 : 4.0;
+          } else if (cType === CELL_STATION) {
+            stepCost += carrying ? 26.0 : 6.0;
+          }
+        }
+        // When rerouting around congestion, steer around occupied cells
+        if (occupancy && nIdx !== goal) {
+          const occ = occupancy[nIdx];
+          if (occ !== -1 && occ !== ignoreRobotIdx) {
+            const distFromStart = Math.abs(nx - sx) + Math.abs(ny - sy);
+            stepCost += distFromStart <= 6 ? 12.0 : 3.0;
+          }
+        }
 
         const dir = laneDir[nIdx];
         const moveD = MOVE_DIR[d];
@@ -185,7 +205,7 @@ export class GridPathfinder {
               (dir === DIR_E && moveD === DIR_W) ||
               (dir === DIR_W && moveD === DIR_E);
             if (opposite) {
-              stepCost += 18.0; // allows rare exit if surrounded, prefers legal lane loop
+              stepCost += 24.0; // allows rare exit if surrounded, prefers legal lane loop
             } else {
               stepCost += 1.6; // crossing lane perpendicular
             }

@@ -1,5 +1,5 @@
 import { WarehouseEngine } from './engine';
-import { BUILTIN_BUNDLES, cloneBundle } from './strategies';
+import { BUILTIN_BUNDLES, cloneBundle, selectByStrategy } from './strategies';
 import { runStrategyInSandbox } from './strategySandbox';
 import {
   ComparisonRunResult,
@@ -187,8 +187,14 @@ export const DIAGNOSTIC_TEST_DEFS: {
   {
     id: 'experiment_multi_seed_check',
     name: '26. Multi-Seed Experiment Harness Consistency',
-    description: 'Runs FIFO, Earliest Cut-Off, and Highest Priority across 2 paired seeds and verifies win/tie/loss counts sum cleanly.',
+    description: 'Runs FIFO, Earliest Cut-Off, and Highest Priority across 2 paired tight cut-off seeds with non-zero throughput/deadlines and verifies win/tie/loss sums.',
     quick: false,
+  },
+  {
+    id: 'priority_vs_cutoff_diverge',
+    name: '27. Highest Priority vs. Earliest Cut-Off Diverge',
+    description: 'Tests mixed priorities and overlapping cut-offs across order release, rack selection, and outbound sequencing so both strategies choose differently.',
+    quick: true,
   },
 ];
 
@@ -318,10 +324,16 @@ export async function runDiagnosticTestById(
     }
 
     if (id === 'determinism') {
-      const cfg = makeTestConfig({ seed });
+      const cfg = makeTestConfig({
+        seed,
+        truckDispatchIntervalSec: 40,
+        workerStowSec: 1.5,
+        workerPickSec: 1.2,
+        workerToteSec: 1.5,
+      });
       const a = new WarehouseEngine(cfg);
       const b = new WarehouseEngine(cfg);
-      for (let i = 0; i < 200; i++) {
+      for (let i = 0; i < 900; i++) {
         a.step();
         b.step();
       }
@@ -332,22 +344,29 @@ export async function runDiagnosticTestById(
         a.robots[0].y === b.robots[0].y &&
         a.robots[50].x === b.robots[50].x &&
         a.robots[50].y === b.robots[50].y;
+      const nonZero =
+        sumA.unitsStowedTotal > 0 &&
+        sumA.unitsPickedTotal > 0 &&
+        sumA.unitsShippedTotal > 0 &&
+        sumA.ordersShipped > 0;
       const metricsMatch =
         sumA.unitsStowedTotal === sumB.unitsStowedTotal &&
         sumA.unitsPickedTotal === sumB.unitsPickedTotal &&
         sumA.unitsShippedTotal === sumB.unitsShippedTotal &&
+        sumA.ordersShipped === sumB.ordersShipped &&
         sumA.inventory.actualTotal === sumB.inventory.actualTotal &&
         sumA.deadlockCount === sumB.deadlockCount;
-      const ok = rMatch && metricsMatch;
+      const ok = rMatch && nonZero && metricsMatch;
       return {
         id,
         name,
         description,
         status: ok ? 'Pass' : 'Fail',
-        expected: 'Run A and Run B produce identical positions & counters',
-        actual: `stowed ${sumA.unitsStowedTotal}/${sumB.unitsStowedTotal}, picked ${sumA.unitsPickedTotal}/${sumB.unitsPickedTotal}, shipped ${sumA.unitsShippedTotal}/${sumB.unitsShippedTotal}, posMatch=${rMatch}`,
+        expected: 'Non-zero stowed/picked/shipped units & identical positions/counters across Run A and Run B',
+        actual: `stowed ${sumA.unitsStowedTotal}/${sumB.unitsStowedTotal}, picked ${sumA.unitsPickedTotal}/${sumB.unitsPickedTotal}, shipped ${sumA.unitsShippedTotal}/${sumB.unitsShippedTotal} (${sumA.ordersShipped} ord), nonZero=${nonZero}, posMatch=${rMatch}`,
         durationMs: performance.now() - t0,
         seed,
+        error: !nonZero ? 'Test produced zero stowed, picked, or shipped units' : undefined,
       };
     }
 
@@ -437,19 +456,31 @@ export async function runDiagnosticTestById(
     if (id === 'fifo_vs_cutoff') {
       const fifo = BUILTIN_BUNDLES.find((b) => b.id === 'fifo_baseline')!;
       const cutoff = BUILTIN_BUNDLES.find((b) => b.id === 'cutoff_first')!;
-      const cfg = makeTestConfig({ seed, sameDayShare: 0.45, orderArrivalRatePerMin: 26, truckDispatchIntervalSec: 60 });
+      const cfg = makeTestConfig({
+        seed,
+        sameDayShare: 0.45,
+        orderArrivalRatePerMin: 26,
+        truckDispatchIntervalSec: 45,
+        cutoffProfile: 'tight',
+      });
       const resA = runComparisonSimulation(cfg, fifo, 1200);
       const resB = runComparisonSimulation(cfg, cutoff, 1200);
+      const nonZero = resA.ordersShipped > 0 && resB.ordersShipped > 0 && resA.shippedPerHour > 0 && resB.shippedPerHour > 0;
+      const onTimeDiff =
+        resA.onTimePct !== null && resB.onTimePct !== null
+          ? `${(resB.onTimePct - resA.onTimePct).toFixed(1)} pts`
+          : 'Not measurable in window';
       return {
         id,
         name,
         description,
-        status: 'Pass',
-        expected: 'Both strategies complete on identical demand with measured comparison',
+        status: nonZero ? 'Pass' : 'Fail',
+        expected: 'Both strategies ship non-zero orders on identical demand with measured comparison',
         actual: `FIFO: shipped=${resA.ordersShipped}, late=${resA.ordersLate}, picks/visit=${resA.picksPerRackVisit.toFixed(2)} | Cut-Off: shipped=${resB.ordersShipped}, late=${resB.ordersLate}, picks/visit=${resB.picksPerRackVisit.toFixed(2)}`,
         durationMs: performance.now() - t0,
         seed,
-        details: `On-time diff: ${(resB.onTimePct - resA.onTimePct).toFixed(1)} pts · Throughput diff: ${(resB.shippedPerHour - resA.shippedPerHour).toFixed(1)} u/hr`,
+        details: `On-time diff: ${onTimeDiff} · Throughput diff: ${(resB.shippedPerHour - resA.shippedPerHour).toFixed(1)} u/hr`,
+        error: nonZero ? undefined : 'One or both strategies shipped zero orders',
       };
     }
 
@@ -925,18 +956,23 @@ export async function runDiagnosticTestById(
         rackCount: 260,
         orderArrivalRatePerMin: 36,
         inboundArrivalIntervalSec: 20,
+        truckDispatchIntervalSec: 45,
         sameDayShare: 0.3,
         expeditedShare: 0.38,
+        workerStowSec: 1.8,
+        workerPickSec: 1.4,
+        workerToteSec: 1.8,
       });
       const fifo = BUILTIN_BUNDLES.find((b) => b.id === 'fifo_baseline')!;
       const cutoff = BUILTIN_BUNDLES.find((b) => b.id === 'cutoff_first')!;
       const engFifo = new WarehouseEngine(demoCfg, cloneBundle(fifo));
-      for (let i = 0; i < 400; i++) engFifo.step();
+      for (let i = 0; i < 1200; i++) engFifo.step();
       const sFifo = engFifo.getDashboardSummary();
       const bnName = sFifo.bottleneck.name;
       const engCut = new WarehouseEngine(demoCfg, cloneBundle(cutoff));
-      for (let i = 0; i < 400; i++) engCut.step();
+      for (let i = 0; i < 1200; i++) engCut.step();
       const sCut = engCut.getDashboardSummary();
+      const nonZero = sFifo.ordersShipped > 0 && sCut.ordersShipped > 0 && sFifo.shippedPerHour > 0 && sCut.shippedPerHour > 0;
       const ok =
         !engFifo.pausedOnError &&
         !engCut.pausedOnError &&
@@ -944,25 +980,37 @@ export async function runDiagnosticTestById(
         sCut.inventory.balanced &&
         bnName.length > 0 &&
         sFifo.ordersTotal > 0 &&
-        sCut.ordersTotal === sFifo.ordersTotal;
+        sCut.ordersTotal === sFifo.ordersTotal &&
+        nonZero;
       return {
         id,
         name,
         description,
         status: ok ? 'Pass' : 'Fail',
-        expected: 'Both Holiday Peak demo runs complete with identical demand, valid bottleneck, and balanced inventory',
-        actual: `orders=${sFifo.ordersTotal}/${sCut.ordersTotal}, bottleneck="${bnName}", FIFO u/hr=${sFifo.shippedPerHour.toFixed(0)}, Cut-Off u/hr=${sCut.shippedPerHour.toFixed(0)}`,
+        expected: 'Both Holiday Peak demo runs ship non-zero orders with identical demand, valid bottleneck, and balanced inventory',
+        actual: `orders=${sFifo.ordersTotal}/${sCut.ordersTotal}, shipped=${sFifo.ordersShipped}/${sCut.ordersShipped}, bottleneck="${bnName}", FIFO u/hr=${sFifo.shippedPerHour.toFixed(0)}, Cut-Off u/hr=${sCut.shippedPerHour.toFixed(0)}`,
         durationMs: performance.now() - t0,
         seed: 420026,
+        error: !nonZero ? 'Demo run produced zero shipped orders' : undefined,
       };
     }
 
     if (id === 'same_seed_identical_results') {
-      const cfg = makeTestConfig({ seed, robotCount: 120, rackCount: 200 });
+      const cfg = makeTestConfig({
+        seed,
+        robotCount: 140,
+        rackCount: 220,
+        truckDispatchIntervalSec: 40,
+        workerStowSec: 1.5,
+        workerPickSec: 1.2,
+        workerToteSec: 1.5,
+      });
       const b = BUILTIN_BUNDLES.find((x) => x.id === 'cutoff_first')!;
-      const r1 = runComparisonSimulation(cfg, b, 300);
-      const r2 = runComparisonSimulation(cfg, b, 300);
+      const r1 = runComparisonSimulation(cfg, b, 900);
+      const r2 = runComparisonSimulation(cfg, b, 900);
+      const nonZero = r1.ordersShipped > 0 && r1.shippedPerHour > 0 && (r1.totalDistanceCells ?? 0) > 0 && r1.avgRackTripSec > 0;
       const ok =
+        nonZero &&
         r1.ordersShipped === r2.ordersShipped &&
         r1.ordersLate === r2.ordersLate &&
         Math.abs(r1.shippedPerHour - r2.shippedPerHour) < 1e-6 &&
@@ -973,10 +1021,11 @@ export async function runDiagnosticTestById(
         name,
         description,
         status: ok ? 'Pass' : 'Fail',
-        expected: 'Identical orders, throughput, rack trip time, and total distance across identical seeds',
-        actual: `shipped=${r1.ordersShipped}/${r2.ordersShipped}, dist=${r1.totalDistanceCells}/${r2.totalDistanceCells}, avgTrip=${r1.avgRackTripSec.toFixed(2)}/${r2.avgRackTripSec.toFixed(2)}s`,
+        expected: 'Non-zero & identical orders, throughput, rack trip time, and distance across identical seeds',
+        actual: `shipped=${r1.ordersShipped}/${r2.ordersShipped}, u/hr=${r1.shippedPerHour.toFixed(0)}/${r2.shippedPerHour.toFixed(0)}, dist=${r1.totalDistanceCells}/${r2.totalDistanceCells}, avgTrip=${r1.avgRackTripSec.toFixed(2)}/${r2.avgRackTripSec.toFixed(2)}s`,
         durationMs: performance.now() - t0,
         seed,
+        error: !nonZero ? 'Comparison produced zero shipped orders, distance, or rack trip time' : undefined,
       };
     }
 
@@ -1055,9 +1104,19 @@ export async function runDiagnosticTestById(
     }
 
     if (id === 'csv_sql_matches_kpis') {
-      const cfg = makeTestConfig({ seed, robotCount: 140, rackCount: 220, orderArrivalRatePerMin: 26 });
+      const cfg = makeTestConfig({
+        seed,
+        robotCount: 150,
+        rackCount: 240,
+        orderArrivalRatePerMin: 30,
+        truckDispatchIntervalSec: 40,
+        workerStowSec: 1.5,
+        workerPickSec: 1.2,
+        workerToteSec: 1.5,
+        cutoffProfile: 'tight',
+      });
       const eng = new WarehouseEngine(cfg, cloneBundle(BUILTIN_BUNDLES[0]));
-      for (let i = 0; i < 600; i++) eng.step();
+      for (let i = 0; i < 1200; i++) eng.step();
       const sum = eng.getDashboardSummary();
       const bundle = eng.getExportBundle('TEST-EXP-01');
 
@@ -1070,9 +1129,11 @@ export async function runDiagnosticTestById(
       const sqlUnitsShipped = bundle.orderLines.reduce((acc, ln) => acc + Number(ln.qty_shipped ?? 0), 0);
       const sqlUnitsOrdered = bundle.orderLines.reduce((acc, ln) => acc + Number(ln.qty_ordered ?? 0), 0);
       const metaOk = bundle.orders.every((o) => o.run_id === 'TEST-EXP-01' && o.seed === seed && Boolean(o.strategy));
+      const nonZero = sqlOrdersShipped > 0 && sqlUnitsShipped > 0 && sqlOrdersLate > 0;
 
       const ok =
         metaOk &&
+        nonZero &&
         sqlOrdersTotal === sum.ordersTotal &&
         sqlOrdersShipped === sum.ordersShipped &&
         sqlOrdersLate === sum.ordersLate &&
@@ -1085,39 +1146,117 @@ export async function runDiagnosticTestById(
         name,
         description,
         status: ok ? 'Pass' : 'Fail',
-        expected: 'Exported CSV tables & SQL query aggregations match live dashboard KPIs identically',
-        actual: `orders=${sqlOrdersTotal}/${sum.ordersTotal}, shipped=${sqlOrdersShipped}/${sum.ordersShipped}, unitsShipped=${sqlUnitsShipped}/${sum.unitsShippedTotal}, late=${sqlOrdersLate}/${sum.ordersLate}, metaOk=${metaOk}`,
+        expected: 'Non-zero shipped & late orders, CSV tables & SQL aggregations match live KPIs identically',
+        actual: `orders=${sqlOrdersTotal}/${sum.ordersTotal}, shipped=${sqlOrdersShipped}/${sum.ordersShipped}, unitsShipped=${sqlUnitsShipped}/${sum.unitsShippedTotal}, late=${sqlOrdersLate}/${sum.ordersLate}, metaOk=${metaOk}, nonZero=${nonZero}`,
         durationMs: performance.now() - t0,
         seed,
+        error: !nonZero ? 'Export test had zero shipped orders, shipped units, or late orders' : undefined,
       };
     }
 
     if (id === 'experiment_multi_seed_check') {
-      const cfg = makeTestConfig({ seed, robotCount: 120, rackCount: 200, scenarioId: 'holiday_peak', orderArrivalRatePerMin: 30 });
+      const cfg = makeTestConfig({
+        seed,
+        robotCount: 150,
+        rackCount: 240,
+        scenarioId: 'tight_cutoff',
+        cutoffProfile: 'tight',
+        orderArrivalRatePerMin: 34,
+        truckDispatchIntervalSec: 45,
+        workerStowSec: 1.6,
+        workerPickSec: 1.4,
+        workerToteSec: 1.6,
+      });
       const report = runStrategyExperiment({
         baseConfig: cfg,
         seeds: [101, 202],
-        ticksPerRun: 300,
+        ticksPerRun: 1200,
+        warmupTicks: 240,
       });
-      const ok =
+      const nonZero =
+        report.summaries.every((s) => s.shippedPerHour.mean > 0 && (s.pickedPerHour?.mean ?? 0) > 0 && s.avgRackTripSec.mean > 0 && s.totalDistanceCells.mean > 0) &&
+        report.onTimeMeasurable === true &&
+        (report.deadlinesReachedTotal ?? 0) > 0;
+      const sumsOk =
         report.summaries.length === 3 &&
         report.summaries.every((s) => s.runs.length === 2) &&
         report.summaries.every(
           (s) =>
-            s.shippedPerHour.beatsFifoCount +
-              s.shippedPerHour.tiesFifoCount +
-              s.shippedPerHour.worseThanFifoCount ===
-            2,
+            s.shippedPerHour.beatsFifoCount + s.shippedPerHour.tiesFifoCount + s.shippedPerHour.worseThanFifoCount === 2 &&
+            s.avgRackTripSec.beatsFifoCount + s.avgRackTripSec.tiesFifoCount + s.avgRackTripSec.worseThanFifoCount === 2 &&
+            s.totalDistanceCells.beatsFifoCount + s.totalDistanceCells.tiesFifoCount + s.totalDistanceCells.worseThanFifoCount === 2,
         );
+      const ok = nonZero && sumsOk;
       return {
         id,
         name,
         description,
         status: ok ? 'Pass' : 'Fail',
-        expected: '3 strategies × 2 seeds complete with win+tie+loss == 2 for every metric',
-        actual: `strategies=${report.summaries.length}, seeds=${report.seeds.length}, fifoMeanUhr=${report.summaries[0]?.shippedPerHour.mean.toFixed(0)}, cutoffMeanUhr=${report.summaries[1]?.shippedPerHour.mean.toFixed(0)}`,
+        expected: '3 strategies × 2 paired seeds with non-zero throughput/deadlines and win+tie+loss == 2',
+        actual: `strategies=${report.summaries.length}, seeds=${report.seeds.length}, deadlines=${report.deadlinesReachedTotal ?? 0}, FIFO=${report.summaries[0]?.shippedPerHour.mean.toFixed(0)} u/hr, CutOff=${report.summaries[1]?.shippedPerHour.mean.toFixed(0)} u/hr, Prio=${report.summaries[2]?.shippedPerHour.mean.toFixed(0)} u/hr`,
         durationMs: performance.now() - t0,
         seed,
+        error: !nonZero ? 'Experiment produced zero throughput, distance, trip time, or deadlines' : undefined,
+      };
+    }
+
+    if (id === 'priority_vs_cutoff_diverge') {
+      const hpCfg = { mode: 'builtin' as const, builtinId: 'highest_priority' as const, weights: { priority: 0, timeToCutoff: 0, distance: 0, picksPerVisit: 0, queueLength: 0 }, customCode: '' };
+      const ecCfg = { mode: 'builtin' as const, builtinId: 'earliest_cutoff' as const, weights: { priority: 0, timeToCutoff: 0, distance: 0, picksPerVisit: 0, queueLength: 0 }, customCode: '' };
+      // Mixed priorities & overlapping cut-offs:
+      // 0: Standard, arrived earliest (age 600), EARLIEST cut-off (120s)
+      // 1: Same-Day, arrived newest (age 30), LATEST cut-off (400s)
+      // 2: Same-Day, arrived older (age 200), later cut-off (450s)
+      // Under highest_priority: must pick index 2 (Same-Day > Standard, age 200 > age 30 even though cut-off 450 > 400).
+      // Under earliest_cutoff: must pick index 0 (cut-off 120s < 400s < 450s).
+      const mixed = [
+        { id: 'STD-OLD-EARLYCUT', priorityScore: 1, ageSec: 600, seqIndex: 1, timeToCutoffSec: 120, picksPossible: 2 },
+        { id: 'SD-NEW-MIDCUT', priorityScore: 3, ageSec: 30, seqIndex: 3, timeToCutoffSec: 400, picksPossible: 2 },
+        { id: 'SD-OLD-LATECUT', priorityScore: 3, ageSec: 200, seqIndex: 2, timeToCutoffSec: 450, picksPossible: 2 },
+      ];
+      // Tie-break check: same priority AND same arrival time -> cut-off breaks tie
+      const tieBreak = [
+        { id: 'SD-A', priorityScore: 3, ageSec: 100, seqIndex: 5, timeToCutoffSec: 500 },
+        { id: 'SD-B', priorityScore: 3, ageSec: 100, seqIndex: 5, timeToCutoffSec: 180 },
+      ];
+
+      const slots = ['orderRelease', 'rackSelection', 'outboundSequencing'] as const;
+      const slotChecks = slots.map((slot) => {
+        const hpPick = selectByStrategy(slot, hpCfg, mixed);
+        const ecPick = selectByStrategy(slot, ecCfg, mixed);
+        const tbPick = selectByStrategy(slot, hpCfg, tieBreak);
+        return { slot, ok: hpPick === 2 && ecPick === 0 && tbPick === 1, hpPick, ecPick, tbPick };
+      });
+      const allSlotsOk = slotChecks.every((c) => c.ok);
+
+      // Also verify on live engine under tight_cutoff that the two bundles produce distinct runs
+      const liveCfg = makeTestConfig({
+        seed: 1001,
+        scenarioId: 'tight_cutoff',
+        cutoffProfile: 'tight',
+        robotCount: 150,
+        rackCount: 240,
+        orderArrivalRatePerMin: 36,
+      });
+      const [, cutoffB, prioB] = getExperimentStrategies();
+      const rCut = runComparisonSimulation(liveCfg, cutoffB, 1000);
+      const rPrio = runComparisonSimulation(liveCfg, prioB, 1000);
+      const liveDiverged =
+        rCut.shippedPerHour !== rPrio.shippedPerHour ||
+        rCut.pickedPerHour !== rPrio.pickedPerHour ||
+        rCut.totalDistanceCells !== rPrio.totalDistanceCells ||
+        Math.abs(rCut.avgRackTripSec - rPrio.avgRackTripSec) > 0.01;
+
+      const ok = allSlotsOk && liveDiverged;
+      return {
+        id,
+        name,
+        description,
+        status: ok ? 'Pass' : 'Fail',
+        expected: 'All 3 slots rank priority→arrival→cutoff vs. cutoff→priority→arrival, and tight cut-off live runs diverge',
+        actual: `slotsOk=${allSlotsOk} (${slotChecks.map((c) => `${c.slot}:HP=${c.hpPick}/EC=${c.ecPick}`).join(', ')}), liveDiverged=${liveDiverged} (EC=${rCut.shippedPerHour.toFixed(0)} vs HP=${rPrio.shippedPerHour.toFixed(0)} u/hr)`,
+        durationMs: performance.now() - t0,
+        seed: 1001,
       };
     }
 
@@ -1151,39 +1290,115 @@ export function runComparisonSimulation(
   config: SimConfig,
   bundle: StrategyBundle,
   ticks = 1600,
+  warmupTicks = 0,
 ): ComparisonRunResult {
   const t0 = performance.now();
   const eng = new WarehouseEngine(config, cloneBundle(bundle));
+
+  let baseTimeSec = 0;
+  let baseOrdersShipped = 0;
+  let baseUnitsShipped = 0;
+  let baseUnitsPicked = 0;
+  let baseRackPickVisits = 0;
+  let baseTotalPicksOnVisits = 0;
+  let baseDeadlocks = 0;
+  let baseBriefWaits = 0;
+  let baseDistanceCells = 0;
+  let baseTripCount = 0;
+  let capturedWarmup = false;
+
+  const actualWarmup = Math.max(0, Math.min(ticks - 1, warmupTicks));
+
   for (let i = 0; i < ticks; i++) {
     eng.step();
     if (eng.pausedOnError) break;
+    if (actualWarmup > 0 && i + 1 === actualWarmup) {
+      capturedWarmup = true;
+      baseTimeSec = eng.simTimeSec;
+      baseOrdersShipped = eng.eventLogShippedOrders;
+      baseUnitsShipped = eng.unitsShippedTotal;
+      baseUnitsPicked = eng.unitsPickedTotal;
+      baseRackPickVisits = eng.rackPickVisits;
+      baseTotalPicksOnVisits = eng.totalPicksOnVisits;
+      baseDeadlocks = eng.deadlockCount;
+      baseBriefWaits = eng.briefWaitCount;
+      baseDistanceCells = eng.getTotalDistanceCells();
+      baseTripCount = eng.tripRecords.length;
+    }
   }
+
   const sum = eng.getDashboardSummary();
-  const shippedTotal = sum.ordersShipped;
-  const shippedLate = eng.orders.filter((o) => o.status === 'shipped' && o.late).length;
-  const onTimePct =
-    shippedTotal > 0 ? ((shippedTotal - shippedLate) / shippedTotal) * 100 : 100;
-  const sd = sum.onTimeByPriority.find((p) => p.priority === 'Same-Day');
+  const measuredSec = Math.max(1e-6, eng.simTimeSec - baseTimeSec);
+  const measuredHrs = measuredSec / 3600;
+
+  const ordersShipped = Math.max(0, eng.eventLogShippedOrders - baseOrdersShipped);
+  const unitsShipped = Math.max(0, eng.unitsShippedTotal - baseUnitsShipped);
+  const unitsPicked = Math.max(0, eng.unitsPickedTotal - baseUnitsPicked);
+  const visits = Math.max(0, eng.rackPickVisits - baseRackPickVisits);
+  const picksOnVisits = Math.max(0, eng.totalPicksOnVisits - baseTotalPicksOnVisits);
+  const deadlocks = Math.max(0, eng.deadlockCount - baseDeadlocks);
+  const briefWaits = Math.max(0, eng.briefWaitCount - baseBriefWaits);
+  const totalDistanceCells = Math.max(0, eng.getTotalDistanceCells() - baseDistanceCells);
+
+  // Measure rack trip times strictly for trips completed after warm-up
+  const windowTrips = capturedWarmup
+    ? eng.tripRecords.slice(baseTripCount).map((t) => t.totalSec)
+    : eng.tripRecords.map((t) => t.totalSec);
+  let avgRackTripSec = sum.rackTimeSummary.avgTotalSec;
+  let p95RackTripSec = sum.rackTimeSummary.p95TotalSec;
+  if (capturedWarmup && windowTrips.length > 0) {
+    avgRackTripSec = windowTrips.reduce((a, b) => a + b, 0) / windowTrips.length;
+    const sorted = [...windowTrips].sort((a, b) => a - b);
+    p95RackTripSec = sorted[Math.min(sorted.length - 1, Math.floor(0.95 * sorted.length))];
+  } else if (capturedWarmup && windowTrips.length === 0) {
+    avgRackTripSec = 0;
+    p95RackTripSec = 0;
+  }
+
+  // On-time % is measurable ONLY when at least one order's cut-off falls inside the window
+  // (or an order shipped late inside the window).
+  const windowDueOrders = eng.orders.filter((o) => {
+    const duePassed = o.cutoffSec <= eng.simTimeSec;
+    const inMeasuredWindow = !capturedWarmup || o.cutoffSec >= baseTimeSec || (o.shippedAtSec !== null && o.shippedAtSec >= baseTimeSec);
+    return inMeasuredWindow && (duePassed || (o.status === 'shipped' && o.late));
+  });
+  const deadlinesReachedCount = windowDueOrders.length;
+  const onTimeMeasurable = deadlinesReachedCount > 0;
+  const ordersLate = eng.orders.filter((o) => o.late && (!capturedWarmup || o.cutoffSec >= baseTimeSec || (o.shippedAtSec !== null && o.shippedAtSec >= baseTimeSec))).length;
+  const dueMet = windowDueOrders.filter((o) => o.status === 'shipped' && !o.late).length;
+  const onTimePct = onTimeMeasurable ? (dueMet / deadlinesReachedCount) * 100 : null;
+
+  const sdDue = windowDueOrders.filter((o) => o.priority === 'Same-Day');
+  const sameDayOnTimePct =
+    sdDue.length > 0
+      ? (sdDue.filter((o) => o.status === 'shipped' && !o.late).length / sdDue.length) * 100
+      : null;
+
   return {
     strategyId: bundle.id,
     strategyName: bundle.name,
     seed: config.seed,
     simDurationSec: eng.simTimeSec,
-    ordersShipped: shippedTotal,
-    ordersLate: sum.ordersLate,
+    warmupSec: baseTimeSec,
+    measuredDurationSec: measuredSec,
+    ordersShipped,
+    ordersLate,
+    deadlinesReachedCount,
+    onTimeMeasurable,
     onTimePct,
-    sameDayOnTimePct: sd ? sd.onTimePct : 100,
-    shippedPerHour: sum.shippedPerHour,
-    pickedPerHour: sum.pickedPerHour,
-    picksPerRackVisit: sum.picksPerRackVisit,
+    sameDayOnTimePct,
+    shippedPerHour: unitsShipped / measuredHrs,
+    pickedPerHour: unitsPicked / measuredHrs,
+    picksPerRackVisit: visits > 0 ? picksOnVisits / visits : 0,
     robotUtilPct: sum.robotUtilizationPct,
-    avgRackTripSec: sum.rackTimeSummary.avgTotalSec,
-    p95RackTripSec: sum.rackTimeSummary.p95TotalSec,
-    deadlocks: sum.deadlockCount,
+    avgRackTripSec,
+    p95RackTripSec,
+    deadlocks,
+    briefWaits,
     collisions: sum.collisionCount + sum.swapCollisionCount,
     inventoryBalanced: sum.inventory.balanced,
     elapsedMs: performance.now() - t0,
-    totalDistanceCells: eng.getTotalDistanceCells(),
+    totalDistanceCells,
   };
 }
 
@@ -1239,39 +1454,30 @@ function calcMetricStats(
   };
 }
 
-export function runStrategyExperiment(opts: {
+export function buildExperimentReport(opts: {
   baseConfig: SimConfig;
-  seeds?: number[];
-  ticksPerRun?: number;
-  onProgress?: (info: { done: number; total: number; seed: number; strategyName: string }) => void;
-  shouldCancel?: () => boolean;
+  seeds: number[];
+  ticksPerRun: number;
+  warmupTicks?: number;
+  label?: string;
+  runsByStrategy: ComparisonRunResult[][];
+  strategies: StrategyBundle[];
+  elapsedTotalMs: number;
 }): StrategyExperimentReport {
-  const t0 = performance.now();
-  const seeds = opts.seeds ?? EXPERIMENT_SEEDS_10;
-  const ticksPerRun = opts.ticksPerRun ?? 900;
-  const strategies = getExperimentStrategies();
-  const runsByStrategy: ComparisonRunResult[][] = strategies.map(() => []);
-  const total = seeds.length * strategies.length;
-  let done = 0;
+  const fifoRuns = opts.runsByStrategy[0] ?? [];
+  const totalDeadlines = opts.runsByStrategy.reduce(
+    (sum, runs) => sum + runs.reduce((a, r) => a + (r.deadlinesReachedCount ?? 0), 0),
+    0,
+  );
+  const reportMeasurable = totalDeadlines > 0;
 
-  for (let si = 0; si < seeds.length; si++) {
-    const seed = seeds[si];
-    for (let bi = 0; bi < strategies.length; bi++) {
-      if (opts.shouldCancel?.()) {
-        break;
-      }
-      const strat = strategies[bi];
-      opts.onProgress?.({ done, total, seed, strategyName: strat.name });
-      const res = runComparisonSimulation({ ...opts.baseConfig, seed }, strat, ticksPerRun);
-      runsByStrategy[bi].push(res);
-      done++;
-    }
-    if (opts.shouldCancel?.()) break;
-  }
+  const summaries: StrategyExperimentStrategySummary[] = opts.strategies.map((strat, bi) => {
+    const runs = opts.runsByStrategy[bi] ?? [];
+    const stratDeadlines = runs.reduce((a, r) => a + (r.deadlinesReachedCount ?? 0), 0);
+    const stratMeasurable = stratDeadlines > 0;
+    const onTimeVals = runs.map((r) => r.onTimePct ?? 0);
+    const fifoOnTimeVals = fifoRuns.map((r) => r.onTimePct ?? 0);
 
-  const fifoRuns = runsByStrategy[0] ?? [];
-  const summaries: StrategyExperimentStrategySummary[] = strategies.map((strat, bi) => {
-    const runs = runsByStrategy[bi] ?? [];
     return {
       strategyId: strat.id,
       strategyName: strat.name,
@@ -1288,15 +1494,19 @@ export function runStrategyExperiment(opts: {
         true,
         0.05,
       ),
-      onTimePct: calcMetricStats(
-        runs.map((r) => r.onTimePct),
-        fifoRuns.map((r) => r.onTimePct),
-        false,
-        0.05,
-      ),
+      onTimePct: stratMeasurable
+        ? calcMetricStats(onTimeVals, fifoOnTimeVals, false, 0.05)
+        : { mean: 0, min: 0, max: 0, beatsFifoCount: 0, tiesFifoCount: runs.length, worseThanFifoCount: 0 },
+      onTimeMeasurable: stratMeasurable,
       shippedPerHour: calcMetricStats(
         runs.map((r) => r.shippedPerHour),
         fifoRuns.map((r) => r.shippedPerHour),
+        false,
+        0.5,
+      ),
+      pickedPerHour: calcMetricStats(
+        runs.map((r) => r.pickedPerHour),
+        fifoRuns.map((r) => r.pickedPerHour),
         false,
         0.5,
       ),
@@ -1306,22 +1516,95 @@ export function runStrategyExperiment(opts: {
         true,
         1,
       ),
+      deadlocks: calcMetricStats(
+        runs.map((r) => r.deadlocks),
+        fifoRuns.map((r) => r.deadlocks),
+        true,
+        0.5,
+      ),
+      briefWaits: calcMetricStats(
+        runs.map((r) => r.briefWaits ?? 0),
+        fifoRuns.map((r) => r.briefWaits ?? 0),
+        true,
+        0.5,
+      ),
+      collisionsTotal: runs.reduce((a, r) => a + r.collisions, 0),
     };
   });
 
-  const simDurationSec = (ticksPerRun * opts.baseConfig.tickSeconds);
+  const actualWarmupTicks = Math.max(0, Math.min(opts.ticksPerRun - 1, opts.warmupTicks ?? 0));
+  const simDurationSec = opts.ticksPerRun * opts.baseConfig.tickSeconds;
+  const warmupSec = actualWarmupTicks * opts.baseConfig.tickSeconds;
+  const profile =
+    opts.baseConfig.cutoffProfile ?? (opts.baseConfig.scenarioId === 'tight_cutoff' ? 'tight' : 'standard');
+
   return {
-    runId: `EXP-${opts.baseConfig.scenarioId.toUpperCase()}-${seeds.length}S-${Date.now().toString(36).slice(-5)}`,
+    runId: `EXP-${opts.baseConfig.scenarioId.toUpperCase()}-${Math.round(simDurationSec / 60)}M-${opts.seeds.length}S-${Date.now().toString(36).slice(-5)}`,
+    label: opts.label,
     scenarioId: opts.baseConfig.scenarioId,
-    seeds: seeds.slice(0, fifoRuns.length),
-    ticksPerRun,
+    cutoffProfile: profile,
+    seeds: opts.seeds.slice(0, fifoRuns.length),
+    ticksPerRun: opts.ticksPerRun,
+    warmupTicks: actualWarmupTicks,
     simDurationSec,
+    warmupSec,
+    measuredDurationSec: simDurationSec - warmupSec,
+    onTimeMeasurable: reportMeasurable,
+    deadlinesReachedTotal: totalDeadlines,
     completedAtIso: new Date().toISOString(),
-    elapsedTotalMs: performance.now() - t0,
+    elapsedTotalMs: opts.elapsedTotalMs,
     robotCount: opts.baseConfig.robotCount,
     orderArrivalRatePerMin: opts.baseConfig.orderArrivalRatePerMin,
     sameDayShare: opts.baseConfig.sameDayShare,
     expeditedShare: opts.baseConfig.expeditedShare,
     summaries,
   };
+}
+
+export function runStrategyExperiment(opts: {
+  baseConfig: SimConfig;
+  seeds?: number[];
+  ticksPerRun?: number;
+  warmupTicks?: number;
+  label?: string;
+  onProgress?: (info: { done: number; total: number; seed: number; strategyName: string }) => void;
+  shouldCancel?: () => boolean;
+}): StrategyExperimentReport {
+  const t0 = performance.now();
+  const seeds = opts.seeds ?? EXPERIMENT_SEEDS_10;
+  const ticksPerRun = opts.ticksPerRun ?? 3600;
+  const warmupTicks = opts.warmupTicks ?? 0;
+  const strategies = getExperimentStrategies();
+  const runsByStrategy: ComparisonRunResult[][] = strategies.map(() => []);
+  const total = seeds.length * strategies.length;
+  let done = 0;
+
+  for (let si = 0; si < seeds.length; si++) {
+    const seed = seeds[si];
+    for (let bi = 0; bi < strategies.length; bi++) {
+      if (opts.shouldCancel?.()) break;
+      const strat = strategies[bi];
+      opts.onProgress?.({ done, total, seed, strategyName: strat.name });
+      const res = runComparisonSimulation(
+        { ...opts.baseConfig, seed },
+        strat,
+        ticksPerRun,
+        warmupTicks,
+      );
+      runsByStrategy[bi].push(res);
+      done++;
+    }
+    if (opts.shouldCancel?.()) break;
+  }
+
+  return buildExperimentReport({
+    baseConfig: opts.baseConfig,
+    seeds,
+    ticksPerRun,
+    warmupTicks,
+    label: opts.label,
+    runsByStrategy,
+    strategies,
+    elapsedTotalMs: performance.now() - t0,
+  });
 }

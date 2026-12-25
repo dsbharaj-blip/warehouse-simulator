@@ -18,7 +18,7 @@ import {
 } from '../sim/types';
 import { downloadJson } from '../utils/format';
 import { MiniBarComparison } from './Charts';
-import { ExperimentPanel } from './ExperimentPanel';
+import { ExperimentPanel, ExperimentRunOptions } from './ExperimentPanel';
 
 const SLOTS: StrategySlot[] = [
   'orderRelease',
@@ -61,7 +61,7 @@ export const StrategyLabView: React.FC<{
   experimentDone?: number;
   experimentTotal?: number;
   experimentProgressText?: string;
-  onRunExperiment10?: () => void;
+  onRunExperiment10?: (opts: ExperimentRunOptions) => void;
   onCancelExperiment10?: () => void;
 }> = ({
   activeStrategy,
@@ -453,7 +453,9 @@ export const StrategyLabView: React.FC<{
                       <td className="py-2 pr-3 font-medium text-slate-100">{r.strategyName}</td>
                       <td className="px-2 py-2 text-right font-mono tabular-nums text-slate-200">{r.ordersShipped}</td>
                       <td className="px-2 py-2 text-right font-mono tabular-nums text-slate-300">{r.ordersLate}</td>
-                      <td className="px-2 py-2 text-right font-mono tabular-nums text-emerald-400">{r.onTimePct.toFixed(1)}%</td>
+                      <td className="px-2 py-2 text-right font-mono tabular-nums text-emerald-400">
+                        {r.onTimePct !== null ? `${r.onTimePct.toFixed(1)}%` : <span className="font-sans text-[10px] text-amber-300">Not measurable</span>}
+                      </td>
                       <td className="px-2 py-2 text-right font-mono tabular-nums text-sky-300">{r.shippedPerHour.toFixed(1)}</td>
                       <td className="px-2 py-2 text-right font-mono tabular-nums text-slate-200">{r.picksPerRackVisit.toFixed(2)}</td>
                       <td className="px-2 py-2 text-right font-mono tabular-nums text-slate-300">{r.avgRackTripSec.toFixed(1)}s</td>

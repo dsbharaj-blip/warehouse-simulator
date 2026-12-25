@@ -28,6 +28,7 @@ import { ManualControlPanel, ManualControlSnapshot } from './components/ManualCo
 import { InventoryView, OrdersView } from './components/InventoryOrdersViews';
 import { RackLoadingView } from './components/RackLoadingView';
 import { StrategyLabView } from './components/StrategyLabView';
+import { ExperimentRunOptions } from './components/ExperimentPanel';
 import { AnalyticsView } from './components/AnalyticsView';
 import { DiagnosticsView } from './components/DiagnosticsView';
 import { SettingsView } from './components/SettingsView';
@@ -573,12 +574,12 @@ export default function App() {
     });
   };
 
-  const handleRunExperiment10 = () => {
+  const handleRunExperiment10 = (opts: ExperimentRunOptions) => {
     if (experimentRunning) return;
     setExperimentRunning(true);
     setExperimentDone(0);
     setExperimentTotal(30);
-    setExperimentProgressText('Starting 10-seed paired experiment…');
+    setExperimentProgressText(`Starting ${opts.label}…`);
     const ew = new Worker(new URL('./workers/test.worker.ts', import.meta.url), {
       type: 'module',
     });
@@ -617,7 +618,8 @@ export default function App() {
       payload: {
         config: {
           ...config,
-          scenarioId: 'holiday_peak',
+          scenarioId: opts.scenarioId,
+          cutoffProfile: opts.cutoffProfile,
           robotCount: 160,
           rackCount: 280,
           skuCount: 120,
@@ -631,7 +633,9 @@ export default function App() {
           expeditedShare: 0.4,
           workerPickSec: 2.0,
         },
-        ticksPerRun: 1200,
+        ticksPerRun: opts.ticksPerRun,
+        warmupTicks: opts.warmupTicks,
+        label: opts.label,
       },
     });
   };
