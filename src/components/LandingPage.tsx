@@ -17,7 +17,8 @@ export const LandingPage: React.FC<{
   onStartDemo: () => void;
   onOpenSimulator: () => void;
   onOpenCaseStudy: () => void;
-}> = ({ experimentReport, onStartDemo, onOpenSimulator, onOpenCaseStudy }) => {
+  onOpenHowTo?: () => void;
+}> = ({ experimentReport, onStartDemo, onOpenSimulator, onOpenCaseStudy, onOpenHowTo }) => {
   const report = experimentReport ?? savedExperiments.headline;
   const tight = savedExperiments.tightCutoff15m;
   const fifo = report.summaries.find((s) => s.strategyName === 'FIFO');
@@ -46,6 +47,11 @@ export const LandingPage: React.FC<{
           <button onClick={onOpenCaseStudy} className="whitespace-nowrap shrink-0 hover:text-slate-100 transition-colors">
             Case Study
           </button>
+          {onOpenHowTo && (
+            <button onClick={onOpenHowTo} className="whitespace-nowrap shrink-0 hover:text-slate-100 transition-colors">
+              How To
+            </button>
+          )}
           <button onClick={onOpenSimulator} className="whitespace-nowrap shrink-0 hover:text-slate-100 transition-colors">
             Simulator
           </button>

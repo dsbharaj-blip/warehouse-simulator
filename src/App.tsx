@@ -10,6 +10,7 @@ import {
   Download,
   FileText,
   FlaskConical,
+  HelpCircle,
   Home,
   LayoutGrid,
   Pause,
@@ -35,6 +36,7 @@ import { SettingsView } from './components/SettingsView';
 import { GuideModal } from './components/GuideModal';
 import { LandingPage } from './components/LandingPage';
 import { CaseStudyPage } from './components/CaseStudyPage';
+import { HowToPage } from './components/HowToPage';
 import { DemoMetrics, GuidedDemoOverlay } from './components/GuidedDemoOverlay';
 import { DelayAnalyzerView } from './components/DelayAnalyzerView';
 import { SafetyPanel } from './components/SafetyPanel';
@@ -92,6 +94,7 @@ type TabId =
   | 'analytics'
   | 'diagnostics'
   | 'case_study'
+  | 'how_to'
   | 'settings';
 
 const SPEEDS = [1, 5, 20, 100] as const;
@@ -819,6 +822,7 @@ export default function App() {
     { id: 'rack_loading', label: 'Rack Loading', icon: <Cpu className="h-3.5 w-3.5" /> },
     { id: 'analytics', label: 'Analytics', icon: <BarChart3 className="h-3.5 w-3.5" /> },
     { id: 'case_study', label: 'Case Study', icon: <FileText className="h-3.5 w-3.5" /> },
+    { id: 'how_to', label: 'How To', icon: <HelpCircle className="h-3.5 w-3.5" /> },
     { id: 'diagnostics', label: 'Diagnostics', icon: <Activity className="h-3.5 w-3.5" /> },
     { id: 'settings', label: 'Settings', icon: <Settings className="h-3.5 w-3.5" /> },
   ];
@@ -835,6 +839,10 @@ export default function App() {
         onOpenCaseStudy={() => {
           setPage('app');
           setTab('case_study');
+        }}
+        onOpenHowTo={() => {
+          setPage('app');
+          setTab('how_to');
         }}
       />
     );
@@ -1616,6 +1624,13 @@ export default function App() {
           />
         )}
 
+        {tab === 'how_to' && (
+          <HowToPage
+            onOpenTab={(target) => setTab(target)}
+            onStartDemo={startGuidedDemo}
+          />
+        )}
+
         {tab === 'analytics' && (
           <AnalyticsView
             summary={summary}
@@ -1678,7 +1693,11 @@ export default function App() {
         </div>
       )}
 
-      <GuideModal open={guideOpen} onClose={() => setGuideOpen(false)} />
+      <GuideModal
+        open={guideOpen}
+        onClose={() => setGuideOpen(false)}
+        onOpenFullGuide={() => setTab('how_to')}
+      />
     </div>
   );
 }
