@@ -1,5 +1,8 @@
 import {
+  CELL_CHARGER,
   CELL_DOCK,
+  CELL_QUEUE,
+  CELL_STATION,
   CELL_STORAGE,
   CELL_WALL,
   DIR_ANY,
@@ -7,6 +10,10 @@ import {
   DIR_N,
   DIR_S,
   DIR_W,
+  MASK_E,
+  MASK_N,
+  MASK_S,
+  MASK_W,
   WarehouseMap,
   buildWarehouseMap,
   cellIdx,
@@ -120,6 +127,8 @@ const SKU_NOUNS = [
 
 const DX = [0, 1, 0, -1];
 const DY = [-1, 0, 1, 0];
+const MOVE_MASK = [MASK_N, MASK_E, MASK_S, MASK_W];
+const ST_HORIZON = 4;
 
 function percentile(values: number[], p: number): number {
   if (values.length === 0) return 0;
@@ -175,6 +184,8 @@ export class WarehouseEngine {
   private occupancy!: Int32Array;
   private chargerOccupiedBy!: Int32Array;
   private heatmap!: Uint16Array;
+  private cellLoad!: Float32Array;
+  private spaceTimeRes!: Int32Array;
 
   // Counters & telemetry
   private nextShipmentSeq = 1;
@@ -194,6 +205,20 @@ export class WarehouseEngine {
 
   public deadlockCount = 0;
   public briefWaitCount = 0;
+  public onDeadlockRecord?: (rec: {
+    simTimeSec: number;
+    tick: number;
+    kind: 'cycle' | 'stall';
+    x: number;
+    y: number;
+    cellType: number;
+    cause: 'head_on' | 'intersection' | 'station_entry' | 'station_exit' | 'parking' | 'charging';
+    resolved: boolean;
+    robotIds: string[];
+    states: string[];
+    carrying: boolean[];
+    routes: { id: string; x: number; y: number; nextX: number; nextY: number; targetX: number; targetY: number; taskKind: string }[];
+  }) => void;
   public collisionCount = 0;
   public swapCollisionCount = 0;
   public rerouteCount = 0;
@@ -527,6 +552,8 @@ export class WarehouseEngine {
     this.chargerOccupiedBy = new Int32Array(this.map.chargerCells.length);
     this.chargerOccupiedBy.fill(-1);
     this.heatmap = new Uint16Array(this.map.size);
+    this.cellLoad = new Float32Array(this.map.size);
+    this.spaceTimeRes = new Int32Array(this.map.size * ST_HORIZON);
     this.aisleBlockedMask = new Uint8Array(this.map.size);
     this.restrictedMask = new Uint8Array(this.map.size);
     this.restrictedZones = [];
@@ -1194,6 +1221,7 @@ export class WarehouseEngine {
           this.completeInboundStationWork(st);
         }
       } else {
+        if (st.queueRackIds.length > 0) this.advanceStationQueue(st);
         st.workerState = 'idle';
         st.workerTaskSummary =
           st.queueRackIds.length > 0 ? 'Pulling queued rack' : 'Waiting for rack';
@@ -1227,6 +1255,7 @@ export class WarehouseEngine {
           this.completePickStationWork(st);
         }
       } else {
+        if (st.queueRackIds.length > 0) this.advanceStationQueue(st);
         st.workerState = 'idle';
         st.workerTaskSummary =
           st.activeToteIds.length > 0
@@ -1259,6 +1288,7 @@ export class WarehouseEngine {
           this.completeOutboundDockWork(dock);
         }
       } else {
+        if (dock.queueRackIds.length > 0) this.advanceStationQueue(dock);
         dock.workerState = 'idle';
         dock.workerTaskSummary = `Staging: ${dock.stagedToteIds?.length ?? 0} tote(s)`;
       }
@@ -1679,6 +1709,33 @@ export class WarehouseEngine {
 
   private advanceStationQueue(st: StationEntity): void {
     const w = this.map.width;
+    // In a strict one-way single-file station corridor, robots physically inside the
+    // queue/station lane cannot pass each other. Order physically-present racks
+    // closest-to-station first so a rack cannot block another rack that was logically
+    // enqueued earlier but has not yet entered the lane. Strategy order is preserved
+    // for all racks still traveling in the aisles.
+    if (st.queueRackIds.length > 1) {
+      const laneSet = new Set<number>(st.queueCells);
+      laneSet.add(cellIdx(st.x, st.y, w));
+      const inLane: { rid: string; dist: number; origIdx: number }[] = [];
+      const enRoute: string[] = [];
+      for (let i = 0; i < st.queueRackIds.length; i++) {
+        const rid = st.queueRackIds[i];
+        const rk = this.rackById.get(rid);
+        const rb = rk?.carriedByRobotId ? this.robotById.get(rk.carriedByRobotId) : null;
+        if (rb && laneSet.has(cellIdx(rb.x, rb.y, w))) {
+          const dist = Math.abs(rb.x - st.x) + Math.abs(rb.y - st.y);
+          inLane.push({ rid, dist, origIdx: i });
+        } else {
+          enRoute.push(rid);
+        }
+      }
+      if (inLane.length > 0) {
+        inLane.sort((a, b) => (a.dist !== b.dist ? a.dist - b.dist : a.origIdx - b.origIdx));
+        st.queueRackIds = [...inLane.map((e) => e.rid), ...enRoute];
+      }
+    }
+
     for (let i = 0; i < st.queueRackIds.length; i++) {
       const rid = st.queueRackIds[i];
       const rk = this.rackById.get(rid);
@@ -1696,7 +1753,8 @@ export class WarehouseEngine {
         rb.task.targetX = st.x;
         rb.task.targetY = st.y;
       } else {
-        const qIdx = Math.max(0, st.queueCells.length - 1 - Math.max(0, i - 1));
+        const qOffset = st.currentRackId ? i : Math.max(0, i - 1);
+        const qIdx = Math.max(0, st.queueCells.length - 1 - qOffset);
         const qCell = st.queueCells[qIdx];
         if (qCell !== undefined) {
           rb.task.targetX = cellX(qCell, w);
@@ -2279,11 +2337,48 @@ export class WarehouseEngine {
     robot.routeIdx = 0;
   }
 
+  private isDirectedMoveAllowed(
+    fromIdx: number,
+    toIdx: number,
+    w: number,
+    targetIdx: number,
+  ): boolean {
+    const fx = cellX(fromIdx, w);
+    const fy = cellY(fromIdx, w);
+    const tx = cellX(toIdx, w);
+    const ty = cellY(toIdx, w);
+    const dx = tx - fx;
+    const dy = ty - fy;
+    let mask = 0;
+    if (dx === 0 && dy === -1) mask = MASK_N;
+    else if (dx === 1 && dy === 0) mask = MASK_E;
+    else if (dx === 0 && dy === 1) mask = MASK_S;
+    else if (dx === -1 && dy === 0) mask = MASK_W;
+    else return false;
+    if ((this.map.allowedDirs[fromIdx] & mask) !== 0) return true;
+    const ft = this.map.cellType[fromIdx];
+    const tt = this.map.cellType[toIdx];
+    // Endpoint stub exception only for entering/leaving storage or charger pads
+    if (ft === CELL_STORAGE || ft === CELL_CHARGER) return true;
+    if (toIdx === targetIdx && (tt === CELL_STORAGE || tt === CELL_CHARGER)) return true;
+    return false;
+  }
+
   private updateRobots(dt: number): void {
     const w = this.map.width;
     const h = this.map.height;
-    // Scale A* budget with fleet size so carrying robots stay on one-way lanes instead of falling back to greedy steps
-    let pathfindsLeft = Math.min(160, Math.max(48, Math.ceil(this.robots.length * 0.28)));
+    const size = this.map.size;
+    // Scale A* budget with fleet size so carrying robots stay on directed lanes
+    let pathfindsLeft = Math.min(200, Math.max(64, Math.ceil(this.robots.length * 0.35)));
+
+    // Smoothly decay congestion cost map every 4 ticks (identical for all strategies)
+    if ((this.tickCount & 3) === 0) {
+      for (let c = 0; c < size; c++) {
+        const v = this.cellLoad[c];
+        if (v > 0.01) this.cellLoad[c] = v * 0.85;
+        else if (v !== 0) this.cellLoad[c] = 0;
+      }
+    }
 
     // Step 1: Collect movement intents for every active robot
     const intendedCell = new Int32Array(this.robots.length);
@@ -2331,6 +2426,27 @@ export class WarehouseEngine {
       if (!r.task) {
         r.idleSec += dt;
         r.state = 'idle';
+        const curCell = cellIdx(r.x, r.y, w);
+        const curType = this.map.cellType[curCell];
+        if (curType === CELL_QUEUE || curType === CELL_STATION) {
+          for (let d = 0; d < 4; d++) {
+            const dir = (d + i + this.tickCount) % 4;
+            const nx = r.x + DX[dir];
+            const ny = r.y + DY[dir];
+            if (nx <= 1 || ny <= 1 || nx >= w - 2 || ny >= h - 2) continue;
+            const nIdx = cellIdx(nx, ny, w);
+            if (
+              this.occupancy[nIdx] === -1 &&
+              this.map.blocked[nIdx] === 0 &&
+              this.map.cellType[nIdx] !== CELL_WALL &&
+              this.map.cellType[nIdx] !== CELL_DOCK &&
+              this.isDirectedMoveAllowed(curCell, nIdx, w, -1)
+            ) {
+              intendedCell[i] = nIdx;
+              break;
+            }
+          }
+        }
         continue;
       }
 
@@ -2342,21 +2458,23 @@ export class WarehouseEngine {
         continue;
       }
 
-      // Compute A* route if empty (bounded per tick; preserve one-way lanes until repeated stalls)
+      // Compute congestion-aware directed A* route if empty (only relax one-way if dynamic aisle blocks exist)
       if (r.routeIdx >= r.route.length) {
         if (pathfindsLeft > 0) {
           pathfindsLeft--;
           const carrying = r.carryingRackId !== null;
+          const allowEmergencyRelax = this.blockedAisleCount > 0 && r.reroutes >= 8;
           r.route = this.pathfinder.findPath(
             r.x,
             r.y,
             r.task.targetX,
             r.task.targetY,
             carrying,
-            r.reroutes >= 8,
-            4200,
+            allowEmergencyRelax,
+            4800,
             r.reroutes >= 1 ? this.occupancy : undefined,
             i,
+            this.cellLoad,
           );
           r.routeIdx = 0;
         }
@@ -2374,14 +2492,17 @@ export class WarehouseEngine {
       if (r.routeIdx < r.route.length) {
         nextIdx = r.route[r.routeIdx];
       } else {
-        // Lane-respecting greedy fallback step while waiting for A* budget
+        // Directed greedy fallback step while waiting for A* budget
         nextIdx = this.pickGreedyNextCell(r);
       }
 
       if (nextIdx !== -1) {
+        const curIdx = cellIdx(r.x, r.y, w);
+        const targetIdx = cellIdx(r.task.targetX, r.task.targetY, w);
         const nx = cellX(nextIdx, w);
         const ny = cellY(nextIdx, w);
         const dist = Math.abs(nx - r.x) + Math.abs(ny - r.y);
+        const allowEmergencyRelax = this.blockedAisleCount > 0 && r.reroutes >= 8;
         if (
           dist === 1 &&
           nx > 0 &&
@@ -2391,6 +2512,7 @@ export class WarehouseEngine {
           this.map.cellType[nextIdx] !== CELL_WALL &&
           this.map.cellType[nextIdx] !== CELL_DOCK &&
           this.map.blocked[nextIdx] === 0 &&
+          (allowEmergencyRelax || this.isDirectedMoveAllowed(curIdx, nextIdx, w, targetIdx)) &&
           !(
             r.carryingRackId !== null &&
             this.map.cellType[nextIdx] === CELL_STORAGE &&
@@ -2408,52 +2530,122 @@ export class WarehouseEngine {
       }
     }
 
-    // Step 2: Idle and empty waiting robots yield if an active (especially carrying) robot wants their cell
-    for (let i = 0; i < this.robots.length; i++) {
-      const target = intendedCell[i];
-      if (target === -1) continue;
-      const occ = this.occupancy[target];
-      if (occ === -1) continue;
-      const blocker = this.robots[occ];
-      const requester = this.robots[i];
+    // Step 2: Idle and empty waiting robots yield legally along allowedDirs (up to 4-hop cascade)
+    // so dense fleets never stall behind a line of parked idle robots.
+    const tryYieldChain = (occIdx: number, forbidCell: number, depth: number, requesterCarrying: boolean): boolean => {
+      if (depth > 4) return false;
+      const blocker = this.robots[occIdx];
       if (!blocker || blocker.state === 'broken' || blocker.emergencyStopped || blocker.paused || blocker.state === 'charging' || blocker.state === 'at_station' || blocker.state === 'queued') {
-        continue;
+        return false;
       }
-      const isIdle = blocker.state === 'idle' && !blocker.task && intendedCell[occ] === -1;
+      const isIdle = blocker.state === 'idle' && !blocker.task && intendedCell[occIdx] === -1;
       const isEmptyBlockingCarrier =
-        requester.carryingRackId !== null &&
+        requesterCarrying &&
         blocker.carryingRackId === null &&
-        blocker.blockedSec >= 0.75;
-      if (isIdle || isEmptyBlockingCarrier) {
-        const curBlocker = cellIdx(blocker.x, blocker.y, w);
+        blocker.blockedSec >= 0.75 &&
+        depth === 0;
+      if (!isIdle && !isEmptyBlockingCarrier) return false;
+
+      const curBlocker = cellIdx(blocker.x, blocker.y, w);
+      const blockerTarget = blocker.task ? cellIdx(blocker.task.targetX, blocker.task.targetY, w) : -1;
+      // Pass 1: prefer empty non-queue/non-station cells; Pass 2: allow cascade through idle robot ahead
+      for (let pass = 0; pass < 2; pass++) {
         for (let d = 0; d < 4; d++) {
-          const dir = (d + i + this.tickCount) % 4;
+          const dir = (d + occIdx + this.tickCount) % 4;
           const nx = blocker.x + DX[dir];
           const ny = blocker.y + DY[dir];
           if (nx <= 1 || ny <= 1 || nx >= w - 2 || ny >= h - 2) continue;
           const nIdx = cellIdx(nx, ny, w);
           if (
-            nIdx !== curBlocker &&
-            nIdx !== cellIdx(requester.x, requester.y, w) &&
-            this.occupancy[nIdx] === -1 &&
-            this.map.blocked[nIdx] === 0 &&
-            this.map.cellType[nIdx] !== CELL_WALL &&
-            this.map.cellType[nIdx] !== CELL_DOCK
+            nIdx === curBlocker ||
+            nIdx === forbidCell ||
+            this.map.blocked[nIdx] !== 0 ||
+            this.map.cellType[nIdx] === CELL_WALL ||
+            this.map.cellType[nIdx] === CELL_DOCK ||
+            !this.isDirectedMoveAllowed(curBlocker, nIdx, w, blockerTarget)
           ) {
-            intendedCell[occ] = nIdx;
-            if (isEmptyBlockingCarrier) {
-              // Replan from new yielded cell next tick
-              blocker.route = [];
-              blocker.routeIdx = 0;
+            continue;
+          }
+          const nextType = this.map.cellType[nIdx];
+          const nextOcc = this.occupancy[nIdx];
+          if (pass === 0) {
+            if (nextOcc === -1 && nextType !== CELL_QUEUE && nextType !== CELL_STATION) {
+              intendedCell[occIdx] = nIdx;
+              if (isEmptyBlockingCarrier) {
+                blocker.route = [];
+                blocker.routeIdx = 0;
+              }
+              return true;
             }
-            break;
+          } else {
+            if (nextOcc === -1) {
+              intendedCell[occIdx] = nIdx;
+              if (isEmptyBlockingCarrier) {
+                blocker.route = [];
+                blocker.routeIdx = 0;
+              }
+              return true;
+            } else if (nextOcc !== occIdx && tryYieldChain(nextOcc, curBlocker, depth + 1, requesterCarrying)) {
+              intendedCell[occIdx] = nIdx;
+              if (isEmptyBlockingCarrier) {
+                blocker.route = [];
+                blocker.routeIdx = 0;
+              }
+              return true;
+            }
+          }
+        }
+      }
+      return false;
+    };
+
+    for (let i = 0; i < this.robots.length; i++) {
+      const target = intendedCell[i];
+      if (target === -1) continue;
+      const occ = this.occupancy[target];
+      if (occ === -1) continue;
+      const curReq = cellIdx(this.robots[i].x, this.robots[i].y, w);
+      tryYieldChain(occ, curReq, 0, this.robots[i].carryingRackId !== null);
+    }
+
+    // Step 2.5: Multi-step Space-Time Reservation table (horizon = ST_HORIZON steps ahead)
+    // Used for intersection exit admission: do not enter an intersection if the exit is blocked
+    // or reserved by another robot at the corresponding future step.
+    this.spaceTimeRes.fill(-1);
+    for (let i = 0; i < this.robots.length; i++) {
+      const r = this.robots[i];
+      const cur = cellIdx(r.x, r.y, w);
+      const isStationary =
+        intendedCell[i] === -1 ||
+        r.state === 'broken' ||
+        r.state === 'charging' ||
+        r.state === 'at_station' ||
+        r.state === 'queued' ||
+        r.emergencyStopped ||
+        r.paused;
+      if (isStationary) {
+        for (let s = 0; s < ST_HORIZON; s++) {
+          this.spaceTimeRes[s * size + cur] = i;
+        }
+      } else {
+        // Reserve planned next ST_HORIZON cells (carrying robots reserve first in a light pass below)
+        if (r.carryingRackId !== null) {
+          this.spaceTimeRes[intendedCell[i]] = i;
+          for (let s = 1; s < ST_HORIZON; s++) {
+            const ri = r.routeIdx + s;
+            if (ri < r.route.length) {
+              const cell = r.route[ri];
+              if (this.spaceTimeRes[s * size + cell] === -1) {
+                this.spaceTimeRes[s * size + cell] = i;
+              }
+            }
           }
         }
       }
     }
 
-    // Step 3: Iterative collision-free & swap-free move commitment (carrying robots prioritized first)
-    const claimed = new Int32Array(this.map.size);
+    // Step 3: Iterative collision-free & swap-free move commitment with intersection exit admission
+    const claimed = new Int32Array(size);
     claimed.fill(-1);
     const moved = new Uint8Array(this.robots.length);
 
@@ -2476,6 +2668,33 @@ export class WarehouseEngine {
       if (occupant !== -1 && intendedCell[occupant] === cur) {
         return false;
       }
+      // Check intersection exit admission ("don't block the box"):
+      // If entering an intersection cell, require exit cell to not be held by a stationary/blocked robot
+      // or reserved by another robot at step +1 (skip if robot has waited >= 1.25s to prevent starvation).
+      if (
+        this.map.isIntersection[target] === 1 &&
+        r.blockedSec < 1.25 &&
+        r.routeIdx + 1 < r.route.length
+      ) {
+        const exitCell = r.route[r.routeIdx + 1];
+        const resNext = this.spaceTimeRes[size + exitCell];
+        if (resNext !== -1 && resNext !== i) {
+          const holder = this.robots[resNext];
+          if (
+            holder &&
+            (holder.state === 'broken' ||
+              holder.state === 'charging' ||
+              holder.state === 'at_station' ||
+              holder.state === 'queued' ||
+              holder.emergencyStopped ||
+              holder.paused ||
+              holder.carryingRackId !== null)
+          ) {
+            return false;
+          }
+        }
+      }
+
       // Only commit if target is not occupied by a stationary robot and not claimed yet
       if (
         claimed[target] === -1 &&
@@ -2554,6 +2773,12 @@ export class WarehouseEngine {
       r.stuckSec += dt;
       r.state = 'blocked';
 
+      const curIdxWait = cellIdx(r.x, r.y, w);
+      this.cellLoad[curIdxWait] = Math.min(8.0, this.cellLoad[curIdxWait] + 0.35);
+      if (intendedCell[i] !== -1) {
+        this.cellLoad[intendedCell[i]] = Math.min(8.0, this.cellLoad[intendedCell[i]] + 0.25);
+      }
+
       // Count brief wait episode once when wait exceeds 1.0s
       if (prevBlocked < 1.0 && r.blockedSec >= 1.0) {
         this.briefWaitCount++;
@@ -2581,6 +2806,7 @@ export class WarehouseEngine {
         return false;
       }
       const cur = cellIdx(r.x, r.y, w);
+      const targetIdx = r.task ? cellIdx(r.task.targetX, r.task.targetY, w) : -1;
       for (let d = 0; d < 4; d++) {
         const dir = (d + this.tickCount + idx) % 4;
         const nx = r.x + DX[dir];
@@ -2593,6 +2819,7 @@ export class WarehouseEngine {
           this.map.blocked[nIdx] === 0 &&
           this.map.cellType[nIdx] !== CELL_WALL &&
           this.map.cellType[nIdx] !== CELL_DOCK &&
+          this.isDirectedMoveAllowed(cur, nIdx, w, targetIdx) &&
           !(r.carryingRackId !== null && this.map.cellType[nIdx] === CELL_STORAGE)
         ) {
           this.occupancy[cur] = -1;
@@ -2643,6 +2870,26 @@ export class WarehouseEngine {
         const maxBlocked = Math.max(...cycle.map((m) => this.robots[m].blockedSec));
         if (cycle.length >= 2 && maxBlocked >= 1.5) {
           this.deadlockCount++;
+          // Snapshot positions before sidestep mutates robot coordinates
+          const preFirst = this.robots[cycle[0]];
+          const preX = preFirst.x;
+          const preY = preFirst.y;
+          const preCt = this.map.cellType[cellIdx(preX, preY, w)];
+          const preRoutes = cycle.map((m) => {
+            const mm = this.robots[m];
+            const nx = intendedCell[m] !== -1 ? cellX(intendedCell[m], w) : mm.x;
+            const ny = intendedCell[m] !== -1 ? cellY(intendedCell[m], w) : mm.y;
+            return {
+              id: mm.id,
+              x: mm.x,
+              y: mm.y,
+              nextX: nx,
+              nextY: ny,
+              targetX: mm.task?.targetX ?? mm.x,
+              targetY: mm.task?.targetY ?? mm.y,
+              taskKind: mm.task?.kind ?? 'none',
+            };
+          });
           // Prefer sidestepping an empty robot in the cycle first
           const sorted = [...cycle].sort((a, b) => {
             const ea = this.robots[a].carryingRackId === null ? 0 : 1;
@@ -2657,6 +2904,37 @@ export class WarehouseEngine {
               resolvedRobot = this.robots[m];
               break;
             }
+          }
+          if (this.onDeadlockRecord) {
+            const hasCharging = preRoutes.some((rt) => rt.taskKind === 'charge') || preCt === CELL_CHARGER;
+            const inStationZone =
+              preCt === CELL_STATION ||
+              preCt === CELL_QUEUE ||
+              (preX >= 125 && preX <= 143) ||
+              (preX >= 10 && preX <= 22) ||
+              (preX >= 149 && preX <= 156);
+            const hasExit = preRoutes.some((rt) => rt.taskKind.endsWith('_return'));
+            const hasEntry = preRoutes.some((rt) => rt.taskKind.endsWith('_deliver'));
+            let cause: 'head_on' | 'intersection' | 'station_entry' | 'station_exit' | 'parking' | 'charging' = 'intersection';
+            if (hasCharging) cause = 'charging';
+            else if (inStationZone && hasExit) cause = 'station_exit';
+            else if (inStationZone && hasEntry) cause = 'station_entry';
+            else if (preCt === CELL_STORAGE) cause = 'parking';
+            else if (cycle.length === 2) cause = 'head_on';
+            this.onDeadlockRecord({
+              simTimeSec: this.simTimeSec,
+              tick: this.tickCount,
+              kind: 'cycle',
+              x: preX,
+              y: preY,
+              cellType: preCt,
+              cause,
+              resolved,
+              robotIds: cycle.map((m) => this.robots[m].id),
+              states: cycle.map((m) => this.robots[m].state),
+              carrying: cycle.map((m) => this.robots[m].carryingRackId !== null),
+              routes: preRoutes,
+            });
           }
           // Reset timers across cycle members so the same cycle isn't re-counted every tick
           for (const m of cycle) {
@@ -2698,6 +2976,43 @@ export class WarehouseEngine {
           if (trySidestep(i) || behindStationQueue) {
             if (!behindStationQueue) {
               this.deadlockCount++;
+              if (this.onDeadlockRecord) {
+                const ct = this.map.cellType[cellIdx(r.x, r.y, w)];
+                const tk = r.task?.kind ?? 'none';
+                const cause: 'head_on' | 'intersection' | 'station_entry' | 'station_exit' | 'parking' | 'charging' =
+                  tk === 'charge' || ct === CELL_CHARGER
+                    ? 'charging'
+                    : ct === CELL_STATION || ct === CELL_QUEUE
+                      ? (tk.endsWith('_return') ? 'station_exit' : 'station_entry')
+                      : ct === CELL_STORAGE
+                        ? 'parking'
+                        : 'intersection';
+                const nx = intendedCell[i] !== -1 ? cellX(intendedCell[i], w) : r.x;
+                const ny = intendedCell[i] !== -1 ? cellY(intendedCell[i], w) : r.y;
+                this.onDeadlockRecord({
+                  simTimeSec: this.simTimeSec,
+                  tick: this.tickCount,
+                  kind: 'stall',
+                  x: r.x,
+                  y: r.y,
+                  cellType: ct,
+                  cause,
+                  resolved: true,
+                  robotIds: [r.id],
+                  states: [r.state],
+                  carrying: [r.carryingRackId !== null],
+                  routes: [{
+                    id: r.id,
+                    x: r.x,
+                    y: r.y,
+                    nextX: nx,
+                    nextY: ny,
+                    targetX: r.task?.targetX ?? r.x,
+                    targetY: r.task?.targetY ?? r.y,
+                    taskKind: tk,
+                  }],
+                });
+              }
               this.logEvent(
                 'recovery',
                 'deadlock',
@@ -2717,7 +3032,9 @@ export class WarehouseEngine {
     if (!r.task) return -1;
     const w = this.map.width;
     const h = this.map.height;
-    const MOVE_DIR = [DIR_N, DIR_E, DIR_S, DIR_W];
+    const curIdx = cellIdx(r.x, r.y, w);
+    const targetIdx = cellIdx(r.task.targetX, r.task.targetY, w);
+    const allowEmergencyRelax = this.blockedAisleCount > 0 && r.reroutes >= 8;
     let bestIdx = -1;
     let bestScore = Infinity;
     for (let d = 0; d < 4; d++) {
@@ -2730,6 +3047,9 @@ export class WarehouseEngine {
       if (r.carryingRackId && t === CELL_STORAGE && !(nx === r.task.targetX && ny === r.task.targetY)) {
         continue;
       }
+      if (!allowEmergencyRelax && !this.isDirectedMoveAllowed(curIdx, nIdx, w, targetIdx)) {
+        continue;
+      }
       const dist = Math.abs(r.task.targetX - nx) + Math.abs(r.task.targetY - ny);
       const occ = this.occupancy[nIdx];
       let occPenalty = 0;
@@ -2737,22 +3057,12 @@ export class WarehouseEngine {
         const b = this.robots[occ];
         occPenalty =
           b && (b.state === 'queued' || b.state === 'at_station' || b.state === 'charging' || b.state === 'broken')
-            ? 12
-            : 4;
+            ? 14
+            : 5;
       }
-      // Respect one-way travel lanes even in greedy fallback so carrying robots avoid head-on jams
-      let lanePenalty = 0;
-      const dir = this.map.laneDir[nIdx];
-      const moveD = MOVE_DIR[d];
-      if (r.carryingRackId && dir !== DIR_ANY && dir !== 0 && dir !== moveD) {
-        const opposite =
-          (dir === DIR_N && moveD === DIR_S) ||
-          (dir === DIR_S && moveD === DIR_N) ||
-          (dir === DIR_E && moveD === DIR_W) ||
-          (dir === DIR_W && moveD === DIR_E);
-        lanePenalty = opposite ? 18 : 2;
-      }
-      const score = dist + occPenalty + lanePenalty;
+      const loadPenalty = this.cellLoad[nIdx] * 1.2;
+      const dirPenalty = (this.map.allowedDirs[curIdx] & MOVE_MASK[d]) === 0 ? 40 : 0;
+      const score = dist + occPenalty + loadPenalty + dirPenalty;
       if (score < bestScore) {
         bestScore = score;
         bestIdx = nIdx;
@@ -2911,6 +3221,7 @@ export class WarehouseEngine {
       if (!st.queueRackIds.includes(rack.id)) {
         st.queueRackIds.push(rack.id);
       }
+      this.advanceStationQueue(st);
       if (!st.currentRackId && st.queueRackIds[0] === rack.id) {
         st.currentRackId = rack.id;
         rack.status =

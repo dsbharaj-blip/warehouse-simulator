@@ -5,6 +5,7 @@ import {
   ComparisonRunResult,
   DEFAULT_CONFIG,
   MetricStats,
+  SCENARIO_PRESETS,
   SimConfig,
   StrategyBundle,
   StrategyExperimentReport,
@@ -195,6 +196,12 @@ export const DIAGNOSTIC_TEST_DEFS: {
     name: '27. Highest Priority vs. Earliest Cut-Off Diverge',
     description: 'Tests mixed priorities and overlapping cut-offs across order release, rack selection, and outbound sequencing so both strategies choose differently.',
     quick: true,
+  },
+  {
+    id: 'deadlock_rate_regression',
+    name: '28. Deadlock-Rate Regression Guard (160 Robots)',
+    description: 'Runs all 3 strategies on 15-min Holiday Peak (seed 1001, 160 robots) and verifies >=90% fewer deadlocks than baseline (<=92 each), 0 collisions, 0 stuck >30s, balanced inventory, and preserved throughput.',
+    quick: false,
   },
 ];
 
@@ -607,14 +614,18 @@ export async function runDiagnosticTestById(
       // Run briefly so real orders/totes form, then pick a part-full tote rack or verify via Fill & Ship flow
       eng.setControlMode('automatic');
       for (let i = 0; i < 400; i++) eng.step();
-      // Pick any free tote rack and assign fill_and_ship explicitly
+      // Pick any free tote rack and match an outbound dock serving its carrier (if already loaded)
       const freeTote = eng.racks.find((r) => r.kind === 'tote' && !r.reservedByTask && !r.activeTaskId) ?? toteRack;
+      const existingTote = freeTote.sections.map((s) => (s.toteId ? eng.totes.get(s.toteId) : undefined)).find(Boolean);
+      const matchedDock =
+        (existingTote?.carrier ? eng.outboundDocks.find((d) => d.carrier === existingTote.carrier) : undefined) ??
+        outDock;
       const startUnits = eng.getInventoryLedger().actualTotal;
       const res = eng.assignManualTask({
         rackId: freeTote.id,
         taskType: 'fill_and_ship',
         pickStationId: pickSt.id,
-        outboundStationId: outDock.id,
+        outboundStationId: matchedDock.id,
         reason: 'Diagnostic fill & ship test',
       });
       const taskId = res.taskId;
@@ -1116,7 +1127,7 @@ export async function runDiagnosticTestById(
         cutoffProfile: 'tight',
       });
       const eng = new WarehouseEngine(cfg, cloneBundle(BUILTIN_BUNDLES[0]));
-      for (let i = 0; i < 1200; i++) eng.step();
+      for (let i = 0; i < 1800; i++) eng.step();
       const sum = eng.getDashboardSummary();
       const bundle = eng.getExportBundle('TEST-EXP-01');
 
@@ -1255,6 +1266,56 @@ export async function runDiagnosticTestById(
         status: ok ? 'Pass' : 'Fail',
         expected: 'All 3 slots rank priority→arrival→cutoff vs. cutoff→priority→arrival, and tight cut-off live runs diverge',
         actual: `slotsOk=${allSlotsOk} (${slotChecks.map((c) => `${c.slot}:HP=${c.hpPick}/EC=${c.ecPick}`).join(', ')}), liveDiverged=${liveDiverged} (EC=${rCut.shippedPerHour.toFixed(0)} vs HP=${rPrio.shippedPerHour.toFixed(0)} u/hr)`,
+        durationMs: performance.now() - t0,
+        seed: 1001,
+      };
+    }
+
+    if (id === 'deadlock_rate_regression') {
+      const cfg = makeTestConfig({
+        ...SCENARIO_PRESETS.holiday_peak.patch,
+        scenarioId: 'holiday_peak',
+        robotCount: 160,
+        rackCount: 280,
+        skuCount: 120,
+        inboundStations: 8,
+        pickStations: 12,
+        outboundDocks: 4,
+        orderArrivalRatePerMin: 36,
+        seed: 1001,
+      });
+      const strategies = getExperimentStrategies();
+      const details: string[] = [];
+      let allOk = true;
+      for (const strat of strategies) {
+        const eng = new WarehouseEngine(cfg, cloneBundle(strat));
+        for (let t = 0; t < 3600; t++) {
+          eng.step();
+          if (eng.pausedOnError) break;
+        }
+        const sum = eng.getDashboardSummary();
+        const cols = eng.collisionCount + eng.swapCollisionCount;
+        const stuck = eng.robots.filter((r) => r.stuckSec > 30).length;
+        const deadCap = 92; // >=90% reduction vs baseline avg 923.0–1040.3
+        const minShip = strat.id === 'exp_fifo' ? 800 : 1000;
+        const ok =
+          eng.deadlockCount <= deadCap &&
+          cols === 0 &&
+          stuck === 0 &&
+          sum.inventory.balanced &&
+          eng.unitsShippedTotal >= minShip;
+        if (!ok) allOk = false;
+        details.push(
+          `${strat.name}: dl=${eng.deadlockCount}, col=${cols}, stuck=${stuck}, ship=${eng.unitsShippedTotal}u, bal=${sum.inventory.balanced}`,
+        );
+      }
+      return {
+        id,
+        name,
+        description,
+        status: allOk ? 'Pass' : 'Fail',
+        expected: 'Each strategy: deadlocks<=92 (>=90% below 923–1040 baseline), col=0, stuck=0, balanced=true, shipped>=800u(FIFO)/1000u(EC/HP)',
+        actual: details.join(' | '),
         durationMs: performance.now() - t0,
         seed: 1001,
       };

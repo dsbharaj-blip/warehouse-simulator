@@ -24,9 +24,10 @@ This file records the reasonable architectural and domain decisions made while i
 - Simulation runs in a Web Worker with a fixed discrete time step (`dt = 0.25s` simulated time per tick).
 - Speeds: empty travel moves 1 cell per 0.5s (2 cells/s); carrying moves 1 cell per 0.75s (~1.33 cells/s).
 - A* / directed BFS uses flat typed arrays and a monotonically increasing visited stamp to avoid GC pressure with 1,000–2,000 robots.
-- Empty robots may drive under stored racks (`STORAGE_SLOT`); carrying robots must strictly obey one-way travel lanes (`FLOOR_LANE`, `QUEUE_CELL`, `STATION_PAD`).
+- Strict checkerboard directed graph (`allowedDirs` bitmask, zero bidirectional edges verified via BFS): both empty and carrying robots obey directed lanes (`CELL_STORAGE` and `CELL_CHARGER` are endpoint stubs only). Paired N/S exit highways separate station entry from exit.
+- Multi-step space-time reservations (`ST_HORIZON = 4`) enforce intersection exit admission ("don't block the box", with a `1.25s` anti-starvation guard). Physical single-file station queues order in-lane racks closest-to-station first while preserving strategy order for en-route racks; idle robots evacuate queue/station cells and yield in bounded 4-hop cascades along `allowedDirs`.
 - Cell reservation checks prevent two robots from occupying the same cell OR swapping cells head-on (`A -> B` and `B -> A`) during the same tick.
-- Brief traffic waits (crossing `blockedSec >= 1.0s` once per stall) are tracked separately from true deadlocks (`deadlockCount`), which count wait-for cycles (`A -> B -> ... -> A`) persisting `>= 1.5s` or non-cycle, non-station stalls persisting `>= 12.0s` (resetting `stuckSec` after recovery). On reroutes, A* applies queue, station-pad, and occupancy congestion costs and retains one-way lane discipline until `reroutes >= 8`.
+- Brief traffic waits (crossing `blockedSec >= 1.0s` once per stall) are tracked separately from true deadlocks (`deadlockCount`), which count wait-for cycles (`A -> B -> ... -> A`) persisting `>= 1.5s` or non-cycle, non-station stalls persisting `>= 12.0s` (resetting `stuckSec` after recovery). On reroutes, A* applies congestion (`cellLoad`), queue, and station-pad costs and relaxes one-way rules only when dynamic aisle blocks exist and `reroutes >= 8`.
 - Battery drains faster when carrying a rack than when travelling empty, and robots automatically detour to the nearest free charger when battery drops below 22%.
 
 ## 4. Orders, Totes & Outbound Carriers
@@ -57,8 +58,8 @@ This file records the reasonable architectural and domain decisions made while i
 - Paired comparison uses fixed seeds `1001..1010` (`160` robots, `280` racks, `120` SKUs, `8` inbound, `12` pick, `4` outbound, `36` orders/min, `28%` Same-Day, `40%` Expedited).
 - Three real saved runs live in `src/data/experiments.json` (with `baselineExperiment.json` matching the 15-min headline):
   - **Headline (`holiday_peak`, 15 min, 2 min warm-up excluded):** standard cut-offs; 0 deadlines reached inside the window, so On-Time % is reported honestly as `"Not measurable in this window"`.
-  - **Tight Cut-Off Stress (`tight_cutoff`, 15 min, 2 min warm-up excluded):** synthetic overlapping 3–12 min deadlines so late orders occur (`9,134` deadlines reached across the 30 runs).
-  - **Short Window (`holiday_peak`, 5 min, no warm-up):** retained for direct before/after comparison against the pre-fix engine.
+  - **Tight Cut-Off Stress (`tight_cutoff`, 15 min, 2 min warm-up excluded):** synthetic overlapping 3–12 min deadlines so late orders occur (`9,220` deadlines reached across the 30 runs).
+  - **Short Window (`holiday_peak`, 5 min, no warm-up):** retained for direct startup-window comparison.
 - `Highest Priority` ranks strictly by priority class → arrival time → cut-off tie-break across `orderRelease`, `rackSelection`, and `outboundSequencing`; `Earliest Cut-Off` ranks by cut-off → priority class → arrival time.
 
 ## 10. Portfolio Privacy & Synthetic Data Boundaries

@@ -223,7 +223,7 @@ export const CaseStudyPage: React.FC<{
       <section className="space-y-3">
         <h2 className="text-xl font-semibold text-slate-100">02. Approach &amp; Strategy Definitions</h2>
         <p className="text-sm leading-relaxed text-slate-300">
-          A browser-based discrete-tick simulator (Web Worker engine, HTML5 Canvas rendering) models a generic 160 × 100 cell facility with one-way lanes, cell reservation (preventing overlaps and head-on swaps), wait-for-cycle deadlock detection, battery charging, and strict inventory conservation. Every trip is decomposed into seven additive delay buckets that sum strictly to total trip time, and all tables export as Tableau-ready CSVs paired with KPI-reproducing SQL queries.
+          A browser-based discrete-tick simulator (Web Worker engine, HTML5 Canvas rendering) models a generic 160 × 100 cell facility with a strict checkerboard directed lane graph, physical single-file station queues, multi-step space-time reservations with intersection exit admission, congestion-aware A*, wait-for-cycle deadlock detection, battery charging, and strict inventory conservation. Every trip is decomposed into seven additive delay buckets that sum strictly to total trip time, and all tables export as Tableau-ready CSVs paired with KPI-reproducing SQL queries.
         </p>
         <ul className="list-disc space-y-1 pl-5 text-sm leading-relaxed text-slate-300">
           <li><strong>FIFO:</strong> Releases orders, picks racks, and dispatches outbound totes strictly by arrival order.</li>
@@ -304,7 +304,7 @@ export const CaseStudyPage: React.FC<{
 
         {hFifo && hEc && hHp && (
           <p className="text-sm leading-relaxed text-slate-300">
-            In the <strong>15-minute headline run</strong>, both deadline-aware rules improved shipped throughput ({hFifo.shippedPerHour.mean.toFixed(0)} → {hEc.shippedPerHour.mean.toFixed(0)} EC [{pctDelta(hEc.shippedPerHour.mean, hFifo.shippedPerHour.mean)}], {hHp.shippedPerHour.mean.toFixed(0)} HP [{pctDelta(hHp.shippedPerHour.mean, hFifo.shippedPerHour.mean)}]) and picked throughput ({hFifo.pickedPerHour?.mean.toFixed(0)} → {hEc.pickedPerHour?.mean.toFixed(0)} EC, {hHp.pickedPerHour?.mean.toFixed(0)} HP) on 10/10 seeds. Mean rack trip improved slightly ({hFifo.avgRackTripSec.mean.toFixed(1)}s → {hEc.avgRackTripSec.mean.toFixed(1)}s EC [won {hEc.avgRackTripSec.beatsFifoCount}/10, lost {hEc.avgRackTripSec.worseThanFifoCount}/10]; {hHp.avgRackTripSec.mean.toFixed(1)}s HP [won {hHp.avgRackTripSec.beatsFifoCount}/10, tied {hHp.avgRackTripSec.tiesFifoCount}, lost {hHp.avgRackTripSec.worseThanFifoCount}]). <strong>Trade-off:</strong> Earliest Cut-Off averaged more deadlocks than FIFO ({hEc.deadlocks?.mean.toFixed(1)} vs {hFifo.deadlocks?.mean.toFixed(1)}, lost {hEc.deadlocks?.worseThanFifoCount}/10) even while shipping more units.
+            In the <strong>15-minute headline run</strong>, both deadline-aware rules improved shipped throughput ({hFifo.shippedPerHour.mean.toFixed(0)} → {hEc.shippedPerHour.mean.toFixed(0)} EC [{pctDelta(hEc.shippedPerHour.mean, hFifo.shippedPerHour.mean)}], {hHp.shippedPerHour.mean.toFixed(0)} HP [{pctDelta(hHp.shippedPerHour.mean, hFifo.shippedPerHour.mean)}]) and picked throughput ({hFifo.pickedPerHour?.mean.toFixed(0)} → {hEc.pickedPerHour?.mean.toFixed(0)} EC, {hHp.pickedPerHour?.mean.toFixed(0)} HP) on 10/10 seeds. Mean rack trip improved slightly ({hFifo.avgRackTripSec.mean.toFixed(1)}s → {hEc.avgRackTripSec.mean.toFixed(1)}s EC [won {hEc.avgRackTripSec.beatsFifoCount}/10, lost {hEc.avgRackTripSec.worseThanFifoCount}/10]; {hHp.avgRackTripSec.mean.toFixed(1)}s HP [won {hHp.avgRackTripSec.beatsFifoCount}/10, tied {hHp.avgRackTripSec.tiesFifoCount}, lost {hHp.avgRackTripSec.worseThanFifoCount}]). Average deadlocks fell to {hFifo.deadlocks?.mean.toFixed(1)} (FIFO), {hEc.deadlocks?.mean.toFixed(1)} (EC), and {hHp.deadlocks?.mean.toFixed(1)} (HP) per 13-min measured window with 0 collisions.
           </p>
         )}
 
@@ -326,17 +326,17 @@ export const CaseStudyPage: React.FC<{
 
         {sFifo && sEc && (
           <p className="text-sm leading-relaxed text-slate-300">
-            In the <strong>5-minute window</strong>, throughput starts much lower ({sFifo.shippedPerHour.mean.toFixed(0)} → {sEc.shippedPerHour.mean.toFixed(0)} u/hr) because racks are still filling the pick/outbound pipeline. <strong>Trade-off:</strong> both Earliest Cut-Off and Highest Priority travelled ~11–12% farther than FIFO on <strong>all 10/10 seeds</strong> ({Math.round(sFifo.totalDistanceCells.mean).toLocaleString()} → {Math.round(sEc.totalDistanceCells.mean).toLocaleString()} cells) and triggered more deadlocks ({sFifo.deadlocks?.mean.toFixed(1)} → {sEc.deadlocks?.mean.toFixed(1)}).
+            In the <strong>5-minute window</strong>, throughput starts much lower ({sFifo.shippedPerHour.mean.toFixed(0)} → {sEc.shippedPerHour.mean.toFixed(0)} u/hr) because racks are still filling the pick/outbound pipeline. Deadlocks stay near zero ({sFifo.deadlocks?.mean.toFixed(1)} FIFO, {sEc.deadlocks?.mean.toFixed(1)} EC, {short5m.summaries[2].deadlocks?.mean.toFixed(1)} HP), with 0 collisions.
           </p>
         )}
 
         {/* Before vs. After Deadlock Fix */}
         <div className="space-y-2">
           <div className="text-sm font-semibold text-slate-100">
-            Deadlock Reduction: Before vs. After Engine Fix (5-min Standard, Same 10 Seeds)
+            Deadlock Prevention: Before vs. After (15-min Headline, 2-min Warm-Up Excluded, Seeds 1001–1010)
           </div>
           <p className="text-xs text-slate-400">
-            Root causes fixed: (1) false-positive counting on every 2.5s retry without cycle detection; (2) returning robots routing directly through station queues/pads; (3) small A* budget dropping robots into a lane-ignoring greedy fallback and premature lane relaxation. Pre-fix figures are recorded from the earlier unpatched engine on the same seeds 1001–1010; post-fix figures match the live 5-min table above.
+            Measured baseline causes across 30 full 15-min runs (29,081 total deadlocks): head-on lane conflicts (63.4%), station-exit conflicts (25.2%), storage parking (5.1%), intersections (3.4%), station entry (1.9%), and charging (1.0%). Fixes applied identically to all strategies: strict checkerboard directed graph with paired station exit highways, single-file physical station queue ordering, multi-step space-time reservations with intersection exit admission, congestion-aware A*, idle queue evacuation, and 4-hop legal yield cascades. Deadlock thresholds were unchanged (1.5s cycle / 12.0s stall).
           </p>
           <div className="overflow-x-auto rounded-md border border-[#223047] bg-[#101928]">
             <table className="w-full border-collapse text-left text-xs font-mono tabular-nums">
@@ -352,28 +352,31 @@ export const CaseStudyPage: React.FC<{
               <tbody className="divide-y divide-[#1b273a]">
                 <tr>
                   <td className="px-3 py-2 font-sans text-slate-100">FIFO</td>
-                  <td className="px-3 py-2 text-right text-emerald-300">838.6 → {short5m.summaries[0].deadlocks?.mean.toFixed(1)} (−92.9%)</td>
-                  <td className="px-3 py-2 text-right text-slate-200">314.4 → {short5m.summaries[0].shippedPerHour.mean.toFixed(1)}</td>
-                  <td className="px-3 py-2 text-right text-slate-200">170.9s → {short5m.summaries[0].avgRackTripSec.mean.toFixed(1)}s</td>
-                  <td className="px-3 py-2 text-right text-slate-300">0 → {short5m.summaries[0].collisionsTotal ?? 0}</td>
+                  <td className="px-3 py-2 text-right text-emerald-300">919.2 → {headline.summaries[0].deadlocks?.mean.toFixed(1)} (−{(((919.2 - (headline.summaries[0].deadlocks?.mean ?? 0)) / 919.2) * 100).toFixed(1)}%)</td>
+                  <td className="px-3 py-2 text-right text-slate-200">3,801 → {Math.round(headline.summaries[0].shippedPerHour.mean).toLocaleString()}</td>
+                  <td className="px-3 py-2 text-right text-slate-200">138.9s → {headline.summaries[0].avgRackTripSec.mean.toFixed(1)}s</td>
+                  <td className="px-3 py-2 text-right text-slate-300">0 → {headline.summaries[0].collisionsTotal ?? 0}</td>
                 </tr>
                 <tr>
                   <td className="px-3 py-2 font-sans text-slate-100">Earliest Cut-Off</td>
-                  <td className="px-3 py-2 text-right text-emerald-300">1,198.5 → {short5m.summaries[1].deadlocks?.mean.toFixed(1)} (−92.8%)</td>
-                  <td className="px-3 py-2 text-right text-slate-200">613.2 → {short5m.summaries[1].shippedPerHour.mean.toFixed(1)}</td>
-                  <td className="px-3 py-2 text-right text-slate-200">158.2s → {short5m.summaries[1].avgRackTripSec.mean.toFixed(1)}s</td>
-                  <td className="px-3 py-2 text-right text-slate-300">0 → {short5m.summaries[1].collisionsTotal ?? 0}</td>
+                  <td className="px-3 py-2 text-right text-emerald-300">1,024.2 → {headline.summaries[1].deadlocks?.mean.toFixed(1)} (−{(((1024.2 - (headline.summaries[1].deadlocks?.mean ?? 0)) / 1024.2) * 100).toFixed(1)}%)</td>
+                  <td className="px-3 py-2 text-right text-slate-200">5,268 → {Math.round(headline.summaries[1].shippedPerHour.mean).toLocaleString()}</td>
+                  <td className="px-3 py-2 text-right text-slate-200">137.5s → {headline.summaries[1].avgRackTripSec.mean.toFixed(1)}s</td>
+                  <td className="px-3 py-2 text-right text-slate-300">0 → {headline.summaries[1].collisionsTotal ?? 0}</td>
                 </tr>
                 <tr>
                   <td className="px-3 py-2 font-sans text-slate-100">Highest Priority</td>
-                  <td className="px-3 py-2 text-right text-emerald-300">1,198.5 → {short5m.summaries[2].deadlocks?.mean.toFixed(1)} (−93.4%)</td>
-                  <td className="px-3 py-2 text-right text-slate-200">613.2 → {short5m.summaries[2].shippedPerHour.mean.toFixed(1)}</td>
-                  <td className="px-3 py-2 text-right text-slate-200">158.2s → {short5m.summaries[2].avgRackTripSec.mean.toFixed(1)}s</td>
-                  <td className="px-3 py-2 text-right text-slate-300">0 → {short5m.summaries[2].collisionsTotal ?? 0}</td>
+                  <td className="px-3 py-2 text-right text-emerald-300">926.6 → {headline.summaries[2].deadlocks?.mean.toFixed(1)} (−{(((926.6 - (headline.summaries[2].deadlocks?.mean ?? 0)) / 926.6) * 100).toFixed(1)}%)</td>
+                  <td className="px-3 py-2 text-right text-slate-200">5,319 → {Math.round(headline.summaries[2].shippedPerHour.mean).toLocaleString()}</td>
+                  <td className="px-3 py-2 text-right text-slate-200">137.9s → {headline.summaries[2].avgRackTripSec.mean.toFixed(1)}s</td>
+                  <td className="px-3 py-2 text-right text-slate-300">0 → {headline.summaries[2].collisionsTotal ?? 0}</td>
                 </tr>
               </tbody>
             </table>
           </div>
+          <p className="text-xs text-slate-400">
+            Scaling check (10-min Holiday Peak, seeds 1001–1003, 0 collisions, 0 stuck &gt;30s, balanced inventory): 400 robots averaged 5.7 (FIFO), 11.0 (EC), and 13.0 (HP) deadlocks at 0.86–0.99 ms/tick; 1,000 robots averaged 15.7 (FIFO), 21.7 (EC), and 32.7 (HP) deadlocks at 1.53–1.63 ms/tick.
+          </p>
         </div>
       </section>
 
@@ -382,7 +385,7 @@ export const CaseStudyPage: React.FC<{
         <h2 className="text-xl font-semibold text-slate-100">07. What I Would Test Next</h2>
         <ul className="list-disc space-y-1.5 pl-5 text-sm leading-relaxed text-slate-300">
           <li>60–120 simulated minute windows under standard 15–25 min cut-offs to test long-horizon backlog accumulation and battery-charging cycles.</li>
-          <li>One-way cross-aisle and station-apron redesign to further reduce the remaining 2-robot wait-for cycles (~900–1,024 per 15-min peak run).</li>
+          <li>Dedicated empty-robot parking pockets near high-turnover storage rows to cut the remaining empty-on-empty storage deadlocks (58% of the residual 215 events across 30 full runs).</li>
           <li>Dynamic slotting sensitivity (ABC fast-mover placement vs. random placement) and scheduled station outage recovery.</li>
         </ul>
       </section>
@@ -392,9 +395,9 @@ export const CaseStudyPage: React.FC<{
         <h2 className="text-xl font-semibold text-slate-100">08. Limitations</h2>
         <ul className="list-disc space-y-1.5 pl-5 text-sm leading-relaxed text-slate-300">
           <li>All data is synthetic, with idealized cell-by-cell kinematics (no acceleration curves, human walking delays, or sensor calibration noise).</li>
-          <li>True 2-robot wait-for cycles still occur under heavy 15-minute Holiday Peak saturation (~900–1,024 cycles per run) and remain higher under Earliest Cut-Off in standard 15-min runs; they recover safely with 0 collisions but represent residual aisle contention.</li>
+          <li>A small residual of deadlocks remains (~4.8–6.9 per 13-min measured run at 160 robots; ~15.7–32.7 per 10-min run at 1,000 robots), dominated by empty-robot storage parking stubs and dense 4-way intersections; all recover safely with 0 collisions.</li>
           <li>The tight cut-off stress run uses compressed 3–12 min deadlines purely to exercise deadline misses inside a 15-min benchmark—absolute on-time percentages should not be extrapolated directly to real fulfillment centers.</li>
-          <li>10-seed experiments use 160 robots / 280 racks to complete reproducibly in ~19–70 seconds; full 1,000-robot fleet runs behave differently under aisle congestion.</li>
+          <li>10-seed experiments use 160 robots / 280 racks to complete reproducibly in ~60 seconds; full 1,000-robot fleet runs were checked on 3 seeds for 10 simulated minutes.</li>
         </ul>
       </section>
     </article>

@@ -1,14 +1,14 @@
 import {
+  CELL_CHARGER,
   CELL_DOCK,
   CELL_QUEUE,
   CELL_STATION,
   CELL_STORAGE,
   CELL_WALL,
-  DIR_ANY,
-  DIR_E,
-  DIR_N,
-  DIR_S,
-  DIR_W,
+  MASK_E,
+  MASK_N,
+  MASK_S,
+  MASK_W,
   WarehouseMap,
   cellIdx,
   cellX,
@@ -17,7 +17,7 @@ import {
 
 const DX = [0, 1, 0, -1];
 const DY = [-1, 0, 1, 0];
-const MOVE_DIR = [DIR_N, DIR_E, DIR_S, DIR_W];
+const MOVE_MASK = [MASK_N, MASK_E, MASK_S, MASK_W];
 
 /**
  * Reusable zero-allocation A* pathfinder over the 160x100 warehouse grid.
@@ -50,11 +50,14 @@ export class GridPathfinder {
   }
 
   /**
-   * Computes a route from (sx, sy) to (gx, gy).
-   * - If carrying === true: robots MUST stay off storage slots (except start/goal),
-   *   strongly avoid passing through station queues/pads, and obey one-way travel lanes.
-   * - If carrying === false: robots may drive under stored racks freely.
-   * - Never enters CELL_WALL, CELL_DOCK, or dynamically blocked aisle cells (except start).
+   * Computes a route from (sx, sy) to (gx, gy) on the directed traffic graph.
+   * - Enforces map.allowedDirs strictly for BOTH carrying and empty robots so
+   *   two-robot head-on swaps cannot occur on lanes, intersections, or queues.
+   * - Only allows leaving start/entering goal against allowedDirs when that
+   *   endpoint is a CELL_STORAGE or CELL_CHARGER dead-end stub.
+   * - Carrying robots stay off storage slots except start/goal.
+   * - Applies optional congestionCost (smoothed per-cell load) and occupancy
+   *   penalties identically for every strategy.
    */
   findPath(
     sx: number,
@@ -63,9 +66,10 @@ export class GridPathfinder {
     gy: number,
     carrying: boolean,
     relaxOneWay = false,
-    maxExpansions = 4200,
+    maxExpansions = 4800,
     occupancy?: Int32Array,
     ignoreRobotIdx = -1,
+    congestionCost?: Float32Array,
   ): number[] {
     const start = cellIdx(sx, sy, this.w);
     const goal = cellIdx(gx, gy, this.w);
@@ -79,9 +83,11 @@ export class GridPathfinder {
     }
     const s = this.stamp;
 
-    const { cellType, laneDir, blocked } = this.map;
+    const { cellType, allowedDirs, blocked } = this.map;
     const w = this.w;
     const h = this.h;
+    const startIsStub = cellType[start] === CELL_STORAGE || cellType[start] === CELL_CHARGER;
+    const goalIsStub = cellType[goal] === CELL_STORAGE || cellType[goal] === CELL_CHARGER;
 
     let heapSize = 0;
     const push = (node: number, f: number) => {
@@ -156,6 +162,8 @@ export class GridPathfinder {
       }
 
       const curG = this.gScore[cur];
+      const curMask = allowedDirs[cur];
+      const curIsStartStub = cur === start && startIsStub;
 
       for (let d = 0; d < 4; d++) {
         const nx = cx + DX[d];
@@ -173,44 +181,43 @@ export class GridPathfinder {
           continue;
         }
 
+        // Strict directed-graph edge check (only bypass for storage/charger endpoint stubs or emergency blocked aisles)
+        const dirOk = (curMask & MOVE_MASK[d]) !== 0;
+        const stubException =
+          curIsStartStub || (nIdx === goal && goalIsStub);
+        if (!dirOk && !stubException && !relaxOneWay) {
+          continue;
+        }
+
         let stepCost = 1.0;
-        if (!carrying && cType === CELL_STORAGE) {
-          stepCost = 1.05; // empty robots can freely drive under stored racks
+        if (!dirOk && !stubException) {
+          // Emergency relaxation when a dynamic aisle block isolates a region
+          stepCost += 40.0;
+        }
+        if (!carrying && cType === CELL_STORAGE && nIdx !== goal) {
+          stepCost += 0.25; // slight preference for open lanes over under-rack transit
         }
         // Keep passing/returning robots out of station queues and other station pads
         if (nIdx !== goal) {
           if (cType === CELL_QUEUE) {
-            stepCost += carrying ? 20.0 : 4.0;
+            stepCost += carrying ? 24.0 : 8.0;
           } else if (cType === CELL_STATION) {
-            stepCost += carrying ? 26.0 : 6.0;
+            stepCost += carrying ? 32.0 : 12.0;
           }
         }
-        // When rerouting around congestion, steer around occupied cells
+        // Congestion-aware routing: smoothed historical/active load across lanes
+        if (congestionCost && nIdx !== goal) {
+          const load = congestionCost[nIdx];
+          if (load > 0.05) {
+            stepCost += Math.min(8.0, load * 1.4);
+          }
+        }
+        // Immediate occupancy avoidance around congested neighbors
         if (occupancy && nIdx !== goal) {
           const occ = occupancy[nIdx];
           if (occ !== -1 && occ !== ignoreRobotIdx) {
             const distFromStart = Math.abs(nx - sx) + Math.abs(ny - sy);
-            stepCost += distFromStart <= 6 ? 12.0 : 3.0;
-          }
-        }
-
-        const dir = laneDir[nIdx];
-        const moveD = MOVE_DIR[d];
-        if (dir !== DIR_ANY && dir !== 0 && dir !== moveD) {
-          if (carrying && !relaxOneWay) {
-            // Check if opposite direction: strongly discourage / disallow on one-way lanes
-            const opposite =
-              (dir === DIR_N && moveD === DIR_S) ||
-              (dir === DIR_S && moveD === DIR_N) ||
-              (dir === DIR_E && moveD === DIR_W) ||
-              (dir === DIR_W && moveD === DIR_E);
-            if (opposite) {
-              stepCost += 24.0; // allows rare exit if surrounded, prefers legal lane loop
-            } else {
-              stepCost += 1.6; // crossing lane perpendicular
-            }
-          } else {
-            stepCost += 0.35;
+            stepCost += distFromStart <= 6 ? 6.0 : 1.5;
           }
         }
 
